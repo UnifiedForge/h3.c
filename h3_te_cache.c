@@ -20,6 +20,16 @@ static char tc_root[PATH_MAX];
 static int tc_on = -1;
 static unsigned tc_ref_asked, tc_ref_hit, tc_text_asked, tc_text_hit;
 
+/* Pinned references (see the header). */
+#define TC_PIN_MAX 256
+typedef struct { char real[PATH_MAX]; char label[256]; } tc_pin;
+static tc_pin tc_pins[TC_PIN_MAX];
+static size_t tc_pin_count;
+static char tc_source_real[PATH_MAX];
+static unsigned tc_pin_hit, tc_pin_new;
+static const char *tc_kinds_ref[] = {"vae", "vaem", "vision", "audio"};
+static void pin_begin(void);
+
 static int tc_enabled(void) {
     if (tc_on < 0) {
         const char *value = getenv("H3_TE_CACHE");
@@ -30,10 +40,14 @@ static int tc_enabled(void) {
 
 void h3_tc_begin(const char *model_dir) {
     tc_ref_asked = tc_ref_hit = tc_text_asked = tc_text_hit = 0;
+    tc_pin_hit = tc_pin_new = 0;
+    tc_pin_count = 0;
+    tc_source_real[0] = '\0';
     tc_root[0] = '\0';
     const char *dir = getenv("H3_TE_CACHE_DIR");
     if (dir && *dir) {
         snprintf(tc_root, sizeof(tc_root), "%s", dir);
+        pin_begin();
         return;
     }
     if (!model_dir || !*model_dir) return;
@@ -45,6 +59,14 @@ void h3_tc_begin(const char *model_dir) {
     if (slash) *slash = '\0';
     else snprintf(model, sizeof(model), ".");
     snprintf(tc_root, sizeof(tc_root), "%s/te_cache", model);
+    pin_begin();
+}
+
+void h3_tc_source(const char *path) {
+    tc_source_real[0] = '\0';
+    if (!path || !*path) return;
+    if (!realpath(path, tc_source_real))
+        snprintf(tc_source_real, sizeof(tc_source_real), "%s", path);
 }
 
 void h3_tc_report(void) {
@@ -53,6 +75,9 @@ void h3_tc_report(void) {
             tc_ref_hit, tc_ref_asked,
             !tc_text_asked ? "not asked" :
             tc_text_hit ? "from cache" : "encoded");
+    if (tc_pin_count)
+        fprintf(stderr, "h3: te_cache: pinned %u from cache, %u newly pinned\n",
+                tc_pin_hit, tc_pin_new);
 }
 
 /* ---- keys ---- */
@@ -163,6 +188,223 @@ static void key_path(tc_key *key, const char *kind, char *path, size_t size,
     snprintf(path, size, "%s/%s/%s.h3tc", tc_root, kind, hex);
 }
 
+/* ---- pinned references ---- */
+
+static void pin_add(const char *entry, size_t length) {
+    while (length && (entry[length - 1] == '\r' || entry[length - 1] == '\n')) length--;
+    if (!length || tc_pin_count >= TC_PIN_MAX) return;
+    char path[PATH_MAX];
+    const char *tab = memchr(entry, '\t', length);
+    size_t path_length = tab ? (size_t)(tab - entry) : length;
+    if (!path_length || path_length >= sizeof(path)) return;
+    memcpy(path, entry, path_length);
+    path[path_length] = '\0';
+    tc_pin *pin = &tc_pins[tc_pin_count];
+    if (!realpath(path, pin->real)) snprintf(pin->real, sizeof(pin->real), "%s", path);
+    pin->label[0] = '\0';
+    if (tab) {
+        size_t label_length = length - path_length - 1;
+        if (label_length >= sizeof(pin->label)) label_length = sizeof(pin->label) - 1;
+        memcpy(pin->label, tab + 1, label_length);
+        pin->label[label_length] = '\0';
+        for (char *c = pin->label; *c; c++) if (*c == '\t') *c = ' ';
+    }
+    tc_pin_count++;
+}
+
+static void pin_parse(const char *list, char separator) {
+    while (list && *list) {
+        const char *end = strchr(list, separator);
+        size_t length = end ? (size_t)(end - list) : strlen(list);
+        pin_add(list, length);
+        list = end ? end + 1 : NULL;
+    }
+}
+
+static const tc_pin *pin_current(void) {
+    if (!tc_pin_count || !tc_source_real[0]) return NULL;
+    for (size_t index = 0; index < tc_pin_count; index++)
+        if (!strcmp(tc_pins[index].real, tc_source_real)) return &tc_pins[index];
+    return NULL;
+}
+
+/* <hash>.h3tc -> <hash>.pin */
+static void pin_sidecar(const char *entry, char *out, size_t size) {
+    snprintf(out, size, "%s", entry);
+    size_t length = strlen(out);
+    if (length > 5 && !strcmp(out + length - 5, ".h3tc")) out[length - 5] = '\0';
+    strncat(out, ".pin", size - strlen(out) - 1);
+}
+
+static int pin_plain(const char *text) { return text && !strpbrk(text, "\t\n\r"); }
+
+static void pin_stat_line(FILE *file, const char *path) {
+    struct stat status;
+    if (stat(path, &status) == 0)
+        fprintf(file, "stat\t%s\t%lld\t%lld\t%ld\n", path, (long long)status.st_size,
+                (long long)status.st_mtimespec.tv_sec, (long)status.st_mtimespec.tv_nsec);
+    else
+        fprintf(file, "stat\t%s\t-1\t0\t0\n", path);
+}
+
+/* Everything the entry's key depends on besides its input: the binary, both
+ * shader sources key_engine() reads, every top-level file of the weights. */
+static int pin_write(const char *entry, const char *kind, const char *weights,
+                     const tc_pin *pin) {
+    char exe[PATH_MAX], real[PATH_MAX], shader[PATH_MAX], cwd[PATH_MAX], dir[PATH_MAX];
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) != 0) return 0;
+    if (realpath(exe, real)) snprintf(exe, sizeof(exe), "%s", real);
+    snprintf(shader, sizeof(shader), "%s", exe);
+    char *slash = strrchr(shader, '/');
+    if (slash) snprintf(slash + 1, sizeof(shader) - (size_t)(slash + 1 - shader),
+                        "h3_shaders.metal");
+    if (!getcwd(cwd, sizeof(cwd))) return 0;
+    strncat(cwd, "/h3_shaders.metal", sizeof(cwd) - strlen(cwd) - 1);
+    if (!weights || !realpath(weights, dir)) return 0;
+    if (!pin_plain(exe) || !pin_plain(cwd) || !pin_plain(dir) ||
+        !pin_plain(tc_source_real)) return 0;
+    char sidecar[PATH_MAX], temporary[PATH_MAX];
+    pin_sidecar(entry, sidecar, sizeof(sidecar));
+    snprintf(temporary, sizeof(temporary), "%s.tmp.%d", sidecar, (int)getpid());
+    FILE *file = fopen(temporary, "w");
+    if (!file) return 0;
+    fprintf(file, "h3 te_cache pin v1\nlabel\t%s\nkind\t%s\nsource\t%s\n",
+            pin->label, kind, tc_source_real);
+    pin_stat_line(file, exe);
+    pin_stat_line(file, shader);
+    pin_stat_line(file, cwd);
+    DIR *handle = opendir(dir);
+    unsigned count = 0;
+    if (handle) {
+        struct dirent *item;
+        while ((item = readdir(handle))) {
+            if (item->d_name[0] == '.') continue;
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
+            if (!pin_plain(path)) continue;
+            pin_stat_line(file, path);
+            count++;
+        }
+        closedir(handle);
+    }
+    fprintf(file, "dir\t%s\t%u\n", dir, count);
+    int ok = fclose(file) == 0 && rename(temporary, sidecar) == 0;
+    if (!ok) (void)unlink(temporary);
+    return ok;
+}
+
+/* After a hit or a store: pin the entry when its source is in the list. */
+static void pin_note(const char *entry, const char *kind, const char *weights, int hit) {
+    const tc_pin *pin = pin_current();
+    if (!pin) return;
+    const char *name = strrchr(tc_source_real, '/');
+    name = name ? name + 1 : tc_source_real;
+    if (!pin_write(entry, kind, weights, pin)) {
+        fprintf(stderr, "h3: te_cache: warning: cannot pin %s %s\n", kind, name);
+        return;
+    }
+    if (hit) tc_pin_hit++;
+    else tc_pin_new++;
+    fprintf(stderr, "h3: te_cache: pinned %s %s %s\n", hit ? "hit" : "miss", kind, name);
+}
+
+static void pin_label(const char *sidecar, char *label, size_t size) {
+    label[0] = '\0';
+    FILE *file = fopen(sidecar, "r");
+    if (!file) return;
+    char line[512];
+    while (fgets(line, sizeof(line), file))
+        if (!strncmp(line, "label\t", 6)) {
+            snprintf(label, size, "%s", line + 6);
+            label[strcspn(label, "\r\n")] = '\0';
+            break;
+        }
+    fclose(file);
+}
+
+/* 1 while every recorded file still has its recorded size and mtime and the
+ * weight folder has as many entries: the key can still be produced. */
+static int pin_alive(const char *sidecar) {
+    FILE *file = fopen(sidecar, "r");
+    if (!file) return 0;
+    char *line = NULL;
+    size_t capacity = 0;
+    int alive = 1, header = 0;
+    while (alive && getline(&line, &capacity, file) > 0) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!strcmp(line, "h3 te_cache pin v1")) { header = 1; continue; }
+        char *fields[5] = {0};
+        int count = 0;
+        for (char *cursor = line, *field; count < 5 && (field = strsep(&cursor, "\t"));)
+            fields[count++] = field;
+        if (count == 5 && !strcmp(fields[0], "stat")) {
+            struct stat status;
+            long long want = atoll(fields[2]);
+            if (stat(fields[1], &status) != 0) { if (want != -1) alive = 0; continue; }
+            if (want != (long long)status.st_size ||
+                atoll(fields[3]) != (long long)status.st_mtimespec.tv_sec ||
+                atol(fields[4]) != (long)status.st_mtimespec.tv_nsec) alive = 0;
+        } else if (count == 3 && !strcmp(fields[0], "dir")) {
+            DIR *handle = opendir(fields[1]);
+            if (!handle) { alive = 0; continue; }
+            unsigned entries = 0;
+            struct dirent *item;
+            while ((item = readdir(handle))) if (item->d_name[0] != '.') entries++;
+            closedir(handle);
+            if (entries != (unsigned)strtoul(fields[2], NULL, 10)) alive = 0;
+        }
+    }
+    free(line);
+    fclose(file);
+    return alive && header;
+}
+
+/* Start of a run: read the pin list, drop pins that can never hit again. */
+static void pin_begin(void) {
+    if (!tc_enabled()) return;
+    const char *list = getenv("H3_TE_CACHE_PIN");
+    if (list && *list) pin_parse(list, strchr(list, '\n') ? '\n' : ':');
+    const char *list_file = getenv("H3_TE_CACHE_PIN_FILE");
+    if (list_file && *list_file) {
+        FILE *file = fopen(list_file, "r");
+        if (file) {
+            char *line = NULL;
+            size_t capacity = 0;
+            ssize_t length;
+            while ((length = getline(&line, &capacity, file)) > 0) pin_add(line, (size_t)length);
+            free(line);
+            fclose(file);
+        }
+    }
+    unsigned dead = 0, orphan = 0;
+    for (size_t kind = 0; kind < sizeof(tc_kinds_ref) / sizeof(*tc_kinds_ref); kind++) {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/%s", tc_root, tc_kinds_ref[kind]);
+        DIR *handle = opendir(dir);
+        if (!handle) continue;
+        struct dirent *item;
+        while ((item = readdir(handle))) {
+            size_t length = strlen(item->d_name);
+            if (length < 5 || strcmp(item->d_name + length - 4, ".pin")) continue;
+            char sidecar[PATH_MAX], entry[PATH_MAX];
+            snprintf(sidecar, sizeof(sidecar), "%s/%s", dir, item->d_name);
+            snprintf(entry, sizeof(entry), "%s", sidecar);
+            entry[strlen(entry) - 4] = '\0';
+            strncat(entry, ".h3tc", sizeof(entry) - strlen(entry) - 1);
+            if (access(entry, F_OK) != 0) {
+                if (unlink(sidecar) == 0) orphan++;
+            } else if (!pin_alive(sidecar)) {
+                if (unlink(sidecar) == 0) dead++;
+            }
+        }
+        closedir(handle);
+    }
+    if (dead || orphan)
+        fprintf(stderr, "h3: te_cache: unpinned %u dead (engine or weights changed), "
+                "%u without entry\n", dead, orphan);
+}
+
 /* ---- files ---- */
 
 typedef struct { unsigned char *data; size_t size, capacity; int failed; } tc_out;
@@ -226,15 +468,37 @@ static int file_age_compare(const void *a, const void *b) {
     return 0;
 }
 
+static double env_gigabytes(const char *name, double fallback) {
+    const char *value = getenv(name);
+    double gigabytes = value && *value ? atof(value) : fallback;
+    return gigabytes > 0 ? gigabytes : fallback;
+}
+
+/* Pinned over their own limit: the oldest pinned go, with a warning. */
+static void evict_pinned(tc_file *pinned, size_t count, off_t total) {
+    double gigabytes = env_gigabytes("H3_TE_CACHE_PIN_MAX_GB", 10.0);
+    off_t limit = (off_t)(gigabytes * 1024.0 * 1024.0 * 1024.0);
+    if (total <= limit || !count) return;
+    qsort(pinned, count, sizeof(*pinned), file_age_compare);
+    for (size_t index = 0; index < count && total > limit; index++) {
+        char sidecar[PATH_MAX], label[256];
+        pin_sidecar(pinned[index].path, sidecar, sizeof(sidecar));
+        pin_label(sidecar, label, sizeof(label));
+        if (unlink(pinned[index].path) != 0) continue;
+        (void)unlink(sidecar);
+        total -= pinned[index].size;
+        fprintf(stderr, "h3: te_cache: warning: pinned over %.1f GiB, oldest pinned "
+                "entry removed (%s)\n", gigabytes, label[0] ? label : "no label");
+    }
+}
+
 static void evict(void) {
-    const char *value = getenv("H3_TE_CACHE_MAX_GB");
-    double gigabytes = value && *value ? atof(value) : 10.0;
-    if (!(gigabytes > 0)) gigabytes = 10.0;
+    double gigabytes = env_gigabytes("H3_TE_CACHE_MAX_GB", 20.0);
     off_t limit = (off_t)(gigabytes * 1024.0 * 1024.0 * 1024.0);
     static const char *kinds[] = {"vae", "vaem", "vision", "audio", "text"};
-    tc_file *files = NULL;
-    size_t count = 0, capacity = 0;
-    off_t total = 0;
+    tc_file *files = NULL, *pinned = NULL;
+    size_t count = 0, capacity = 0, pinned_count = 0, pinned_capacity = 0;
+    off_t total = 0, pinned_total = 0;
     for (size_t kind = 0; kind < sizeof(kinds) / sizeof(*kinds); kind++) {
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s/%s", tc_root, kinds[kind]);
@@ -248,6 +512,25 @@ static void evict(void) {
             snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
             struct stat status;
             if (stat(path, &status) != 0) continue;
+            char sidecar[PATH_MAX];
+            struct stat pin_status;
+            pin_sidecar(path, sidecar, sizeof(sidecar));
+            if (kind < 4 && stat(sidecar, &pin_status) == 0) {   /* pinned: not LRU */
+                if (pinned_count == pinned_capacity) {
+                    pinned_capacity = pinned_capacity ? pinned_capacity * 2 : 64;
+                    tc_file *grown = realloc(pinned, pinned_capacity * sizeof(*pinned));
+                    if (!grown) continue;
+                    pinned = grown;
+                }
+                pinned[pinned_count].path = strdup(path);
+                pinned[pinned_count].size = status.st_size;
+                pinned[pinned_count].mtime = status.st_mtimespec;
+                if (pinned[pinned_count].path) {
+                    pinned_total += status.st_size;
+                    pinned_count++;
+                }
+                continue;
+            }
             if (count == capacity) {
                 capacity = capacity ? capacity * 2 : 256;
                 tc_file *grown = realloc(files, capacity * sizeof(*files));
@@ -272,10 +555,14 @@ static void evict(void) {
     }
     for (size_t index = 0; index < count; index++) free(files[index].path);
     free(files);
+    evict_pinned(pinned, pinned_count, pinned_total);
+    for (size_t index = 0; index < pinned_count; index++) free(pinned[index].path);
+    free(pinned);
 }
 
+/* kind/weights: a per-reference entry that may be pinned; NULL for text. */
 static void file_store(const char *path, const unsigned char digest[CC_SHA256_DIGEST_LENGTH],
-                       tc_out *out) {
+                       tc_out *out, const char *kind, const char *weights) {
     if (out->failed) { free(out->data); return; }
     char dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", path);
@@ -297,6 +584,7 @@ static void file_store(const char *path, const unsigned char digest[CC_SHA256_DI
         fprintf(stderr, "h3: te_cache: warning: cannot write %s\n", path);
     }
     free(out->data);
+    if (ok && kind) pin_note(path, kind, weights, 0);
     if (ok) evict();
 }
 
@@ -387,6 +675,7 @@ int h3_tc_video_vae_encode(const char *weight_directory,
         free(in.data);
         if (ok) {
             tc_ref_hit++;
+            pin_note(path, "vae", weight_directory, 1);
             if (progress) progress(1, 1, progress_opaque);
             return 1;
         }
@@ -397,7 +686,7 @@ int h3_tc_video_vae_encode(const char *weight_directory,
                              output, error, error_size)) return 0;
     tc_out out = {0};
     put_video(&out, output, (size_t)24 * output->time * output->height * output->width);
-    file_store(path, digest, &out);
+    file_store(path, digest, &out, "vae", weight_directory);
     return 1;
 }
 
@@ -428,7 +717,7 @@ int h3_tc_video_vae_encode_image_sampled(
     if (file_load(path, digest, &in)) {
         have = get_video(&in, output) && in_get(&in, stats, sizeof(stats));
         free(in.data);
-        if (have) tc_ref_hit++;
+        if (have) { tc_ref_hit++; pin_note(path, "vaem", weight_directory, 1); }
         else h3_video_latent_free(output);
         if (have && progress) progress(1, 1, progress_opaque);
     }
@@ -440,7 +729,7 @@ int h3_tc_video_vae_encode_image_sampled(
         tc_out out = {0};
         put_video(&out, output, (size_t)48 * output->time * output->height * output->width);
         out_put(&out, stats, sizeof(stats));
-        file_store(path, digest, &out);
+        file_store(path, digest, &out, "vaem", weight_directory);
     }
     h3_video_vae_sample_image_moments(output, posterior_noise, stats);
     return 1;
@@ -472,6 +761,7 @@ int h3_tc_vision_encode(const char *weight_directory,
         free(in.data);
         if (ok) {
             tc_ref_hit++;
+            pin_note(path, "vision", weight_directory, 1);
             if (progress) progress(1, 1, progress_opaque);
             return 1;
         }
@@ -481,7 +771,7 @@ int h3_tc_vision_encode(const char *weight_directory,
                                output, error, error_size)) return 0;
     tc_out out = {0};
     put_vision(&out, output);
-    file_store(path, digest, &out);
+    file_store(path, digest, &out, "vision", weight_directory);
     return 1;
 }
 
@@ -515,6 +805,7 @@ int h3_tc_audio_vae_encode(const char *weight_directory,
         free(in.data);
         if (ok) {
             tc_ref_hit++;
+            pin_note(path, "audio", weight_directory, 1);
             if (progress) progress(1, 1, progress_opaque);
             return 1;
         }
@@ -529,7 +820,7 @@ int h3_tc_audio_vae_encode(const char *weight_directory,
     out_u64(&out, (uint64_t)output->length);
     out_put(&out, output->values, (size_t)output->channels * output->stereo *
                                   output->length * sizeof(float));
-    file_store(path, digest, &out);
+    file_store(path, digest, &out, "audio", weight_directory);
     return 1;
 }
 
@@ -572,7 +863,7 @@ static void text_store(const char *path, const unsigned char *digest,
         out_u64(&out, id_count);
         out_put(&out, ids, id_count * sizeof(uint32_t));
     }
-    file_store(path, digest, &out);
+    file_store(path, digest, &out, NULL, NULL);
 }
 
 int h3_tc_text_encode(const char *weight_directory,

@@ -1556,6 +1556,26 @@ done:
     return ok;
 }
 
+/* H3_TE_WARM=1 (Pro's "warm up" of a character): the references are encoded
+ * into te_cache, the run stops before the text encoder and the transformer. */
+static int h3_tc_warm_stop(h3_ctx *ctx) {
+    const char *warm = getenv("H3_TE_WARM");
+    if (!warm || strcmp(warm, "1")) return 0;
+    h3_tc_report();
+    fprintf(stderr, "h3: te_cache: warm-up done, generation skipped\n");
+    h3_set_error(ctx, "te_cache warm-up: references encoded, no generation");
+    return 1;
+}
+
+/* te_cache pinning: the file visual condition IMAGE was read from. */
+static const char *h3_visual_source(const h3_params *params, int ref2va,
+                                    const size_t *reference_indices,
+                                    size_t image) {
+    if (ref2va) return params->references[reference_indices[image]].path;
+    if (image == 0 && params->first_frame) return params->first_frame;
+    return params->last_frame;
+}
+
 h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                        const h3_params *params) {
     if (!ctx) return NULL;
@@ -1914,10 +1934,13 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             }
             h3_audio_latent latent;
             memset(&latent, 0, sizeof(latent));
-            if (!h3_tc_audio_vae_encode(
+            h3_tc_source(audio_path);
+            int audio_ok = h3_tc_audio_vae_encode(
                     audio_vae_path, "h3_shaders.metal", pcm, samples,
                     h3_audio_encoder_progress_bridge, &progress, &latent,
-                    detail, sizeof(detail))) {
+                    detail, sizeof(detail));
+            h3_tc_source(NULL);
+            if (!audio_ok) {
                 free(pcm);
                 h3_audio_latent_free(&latent);
                 h3_set_error(ctx, "%s", detail);
@@ -2047,12 +2070,16 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                                   (size_t)image_latent_w / 4 * 96;
             h3_video_latent latent;
             memset(&latent, 0, sizeof(latent));
-            if (!h3_tc_video_vae_encode(
+            h3_tc_source(h3_visual_source(params, ref2va,
+                                          visual_reference_indices, image));
+            int vae_ok = h3_tc_video_vae_encode(
                     vae_path, "h3_shaders.metal", condition_pixels[image],
                     condition_frames[image], condition_heights[image],
                     condition_widths[image],
                     h3_video_encoder_progress_bridge, &progress,
-                    &latent, detail, sizeof(detail))) {
+                    &latent, detail, sizeof(detail));
+            h3_tc_source(NULL);
+            if (!vae_ok) {
                 h3_video_latent_free(&latent);
                 h3_set_error(ctx, "%s", detail);
                 goto cleanup;
@@ -2085,6 +2112,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         size_t vision_cursor = 0;
         for (size_t image = 0; image < visual_count; image++) {
             size_t reference_index = visual_reference_indices[image];
+            h3_tc_source(h3_visual_source(params, ref2va,
+                                          visual_reference_indices, image));
             if (!ref2va ||
                 params->references[reference_index].kind == H3_REFERENCE_IMAGE) {
                 if (!h3_tc_vision_encode(
@@ -2137,10 +2166,12 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             condition_pixels[image] = NULL;
             if (progress.cancelled) goto cleanup;
         }
+        h3_tc_source(NULL);
         if (vision_cursor != vision_output_count) {
             h3_set_error(ctx, "Qwen reference vision count mismatch");
             goto cleanup;
         }
+        if (h3_tc_warm_stop(ctx)) goto cleanup;
         h3_progress_emit(&progress, "text encoder", 0, 50);
         int text_ok = ref2va ? h3_tc_ref2va(tokenizer_path,
                 tokenizer, text_path, "h3_shaders.metal", prompt,
@@ -2159,6 +2190,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         for (size_t image = 0; image < vision_output_count; image++)
             h3_vision_output_free(&vision_outputs[image]);
     } else {
+        if (h3_tc_warm_stop(ctx)) goto cleanup;
         if (!h3_tokenizer_encode(tokenizer, prompt, 1, &ids, &token_count,
                                  detail, sizeof(detail))) {
             h3_set_error(ctx, "%s", detail);
@@ -2754,9 +2786,12 @@ static int h3_image_encode_reference(
     snprintf(name, sizeof(name), "ref%zu_vision_pixels.f32", index + 1);
     h3_image_dump(name, pixels,
                   (size_t)3 * vision_w * vision_h * sizeof(*pixels));
-    if (!h3_tc_vision_encode(text_path, "h3_shaders.metal", pixels, 1,
+    h3_tc_source(path);
+    int vision_ok = h3_tc_vision_encode(text_path, "h3_shaders.metal", pixels, 1,
                                vision_h, vision_w, h3_vision_progress_bridge,
-                               progress, vision, detail, sizeof(detail))) {
+                               progress, vision, detail, sizeof(detail));
+    h3_tc_source(NULL);
+    if (!vision_ok) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
@@ -2824,10 +2859,13 @@ static int h3_image_encode_reference(
     h3_image_dump(name, posterior_noise, full_count * sizeof(*posterior_noise));
     snprintf(name, sizeof(name), "ref%zu_noise.f32", index + 1);
     h3_image_dump(name, noise, count * sizeof(*noise));
-    if (!h3_tc_video_vae_encode_image_sampled(
+    h3_tc_source(path);
+    int vae_ok = h3_tc_video_vae_encode_image_sampled(
             vae_path, "h3_shaders.metal", encoder_pixels, crop_h, crop_w,
             posterior_noise, h3_video_encoder_progress_bridge, progress,
-            &latent, detail, sizeof(detail))) {
+            &latent, detail, sizeof(detail));
+    h3_tc_source(NULL);
+    if (!vae_ok) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
@@ -3014,6 +3052,7 @@ h3_result *h3_generate_image(h3_ctx *ctx, const char *prompt,
         }
         h3_image_dump("ref_rows.f32", condition_rows,
                       condition_elements * sizeof(*condition_rows));
+        if (h3_tc_warm_stop(ctx)) goto cleanup;
         h3_progress_emit(&progress, "tokenizer", 1, 1);
         h3_progress_emit(&progress, "text encoder", 0, 50);
         if (!h3_tc_image_edit(tokenizer_path,

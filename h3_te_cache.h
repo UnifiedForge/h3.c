@@ -17,7 +17,20 @@
  * it on any cache problem: the cache never fails a run.
  *
  * Env: H3_TE_CACHE=0 off; H3_TE_CACHE_DIR (default <engine>/te_cache, next to
- * the model folder); H3_TE_CACHE_MAX_GB (default 10, LRU by file mtime). */
+ * the model folder); H3_TE_CACHE_MAX_GB (default 10, LRU by file mtime).
+ *
+ * Pinned references (UnifiedForge Pro characters): H3_TE_CACHE_PIN lists the
+ * reference files whose encodings (video VAE latent or H3 Image VAE moments,
+ * Qwen vision, audio latent; never text) this run marks as pinned. Entries are
+ * separated by newlines (a value without a newline is split at ':'); an entry
+ * may end in TAB + label (Pro: "<slug>|<sha12 of the character file>").
+ * H3_TE_CACHE_PIN_FILE names a file with the same lines. A pinned entry has a
+ * text sidecar <hash>.pin beside <hash>.h3tc with the label, the source and the
+ * stat of every file its key depends on (binary, shaders, weight folder). The
+ * LRU skips pinned entries; they have their own limit H3_TE_CACHE_PIN_MAX_GB
+ * (default 10, oldest pinned removed with a warning). At the start of every
+ * run a pin whose recorded files changed (engine rebuilt, weights replaced)
+ * can never hit again: its sidecar is dropped and the LRU takes the entry. */
 #ifndef H3_TE_CACHE_H
 #define H3_TE_CACHE_H
 
@@ -33,6 +46,8 @@
 
 /* Called once per generation with the model folder; resets the hit counters. */
 void h3_tc_begin(const char *model_dir);
+/* The reference file the next per-reference wrapper encodes (NULL: none). */
+void h3_tc_source(const char *path);
 /* One summary line on stderr: "h3: te_cache: references 3/4 from cache,
  * text from cache" (nothing when the cache is off or nothing was asked). */
 void h3_tc_report(void);
