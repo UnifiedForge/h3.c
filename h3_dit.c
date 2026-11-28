@@ -995,6 +995,21 @@ static int lora_branch(h3_dit *dit, const h3_lora_site *site,
                        h3_gpu_tensor *y, const h3_gpu_tensor *x,
                        uint32_t rows, uint32_t input_dim, uint32_t output_dim,
                        char *error, size_t error_size) {
+    /* air-int4: the scratch may be sized on text rows (see lora_flags_done);
+     * a dispatch that does not fit must fail loudly, never write past it. */
+    if (site && site->count && (!dit->lora_delta || !dit->lora_hidden ||
+        (size_t)rows * output_dim > h3_gpu_tensor_elements(dit->lora_delta))) {
+        fail(error, error_size, "LoRA branch scratch too small (%u rows x %u)",
+             rows, output_dim);
+        return 0;
+    }
+    for (unsigned b = 0; site && b < site->count; b++)
+        if ((size_t)rows * site->branches[b].rank >
+            h3_gpu_tensor_elements(dit->lora_hidden)) {
+            fail(error, error_size, "LoRA branch scratch too small (%u rows,"
+                 " rank %u)", rows, site->branches[b].rank);
+            return 0;
+        }
     return h3_lora_dispatch_branch(dit->gpu, site, y, x, dit->lora_hidden,
                                    dit->lora_delta, rows, input_dim,
                                    output_dim, "LoRA", error, error_size);
@@ -2811,11 +2826,22 @@ lora_flags_done:
         /* one shared intermediate on the maximum rank, because
          * the rank is a property of the pair, plus one shared delta. Allocated
          * here, at load, so the denoise loop keeps reporting alloc=0.000GiB. */
+        /* air-int4: with every transformer-block projection merged (load-
+         * time merge, or a fused folder with nothing left as a branch) the
+         * only branches left are the token refiner's and the AdaLN pairs',
+         * whose rows are the text tokens (AdaLN: fewer), so the scratch is
+         * sized on text rows instead of the whole video+audio sequence —
+         * S x 28672 bf16 is ~1.1 GB at 544x960 5 s that no dispatch used.
+         * Same arithmetic, only a smaller buffer. */
+        size_t scratch_rows = dit->sequence;
+        if ((dit->lora_merge || (dit->lora_fused && !dit->block_rest.count)) &&
+            dit->text_rows && dit->text_rows < scratch_rows)
+            scratch_rows = dit->text_rows;
         if (max_rank) {
             dit->lora_hidden = h3_gpu_tensor_new_bf16(
-                dit->gpu, (size_t)dit->sequence * max_rank);
+                dit->gpu, scratch_rows * max_rank);
             dit->lora_delta = h3_gpu_tensor_new_bf16(
-                dit->gpu, (size_t)dit->sequence * max_out_dim);
+                dit->gpu, scratch_rows * max_out_dim);
             if (!dit->lora_hidden || !dit->lora_delta) {
                 fail(error, error_size,
                      "cannot allocate the LoRA branch scratch: %s",
