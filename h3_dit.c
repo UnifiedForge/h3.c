@@ -1823,7 +1823,13 @@ static int fused_find_dir(h3_dit *dit, const h3_lora_set *loras) {
     flag = getenv("H3_QUANTIZED");
     if (flag && !strcmp(flag, "0")) return 0;
     const char *want = getenv("H3_QUANT");
-    if (want && *want && strcmp(want, "int8")) return 0;
+    /* air-int4: H3_QUANT=int4 looks for transformer_int4__<label> instead —
+     * int4 blocks (attention int8 + MLP int4) with the preset LoRA merged in
+     * BF16 before quantizing (fuse_int4.py, the same merge arithmetic). */
+    int want_int4 = want && !strcmp(want, "int4");
+    if (want && *want && strcmp(want, "int8") && !want_int4) return 0;
+    const char *prefix = want_int4 ? "transformer_int4__" : "transformer_int8__";
+    unsigned best_group = 0;
     const char *quant_lora = getenv("H3_QUANT_LORA");
     if (quant_lora && !strcmp(quant_lora, "branch")) return 0;
     if (getenv("H3_EXPORT_INT8_DIR") || getenv("H3_QUANTIZED_DIR")) return 0;
@@ -1855,7 +1861,7 @@ static int fused_find_dir(h3_dit *dit, const h3_lora_set *loras) {
     struct dirent *item;
     while ((item = readdir(directory)) != NULL) {
         const char *name = item->d_name;
-        if (strncmp(name, "transformer_int8__", 18) || strchr(name, '.'))
+        if (strncmp(name, prefix, 18) || strchr(name, '.'))
             continue;
         char first[4400];
         snprintf(first, sizeof(first), "%s/%s/block-%02u.safetensors",
@@ -1866,13 +1872,17 @@ static int fused_find_dir(h3_dit *dit, const h3_lora_set *loras) {
         const char *kind = h3_st_metadata(&block, "h3_quant");
         const char *fused = h3_st_metadata(&block, "fused_lora_key");
         size_t n = 0;
-        for (size_t k = 0; kind && !strcmp(kind, "int8-row") && fused &&
-             k < key_count; k++)
+        unsigned group = kind && !strcmp(kind, "int4-g64") ? 64 :
+                         kind && !strcmp(kind, "int4-g128") ? 128 : 0;
+        int kind_ok = kind && (want_int4 ? group != 0 :
+                               !strcmp(kind, "int8-row"));
+        for (size_t k = 0; kind_ok && fused && k < key_count; k++)
             if (!strcmp(fused, keys[k])) { n = counts[k]; break; }
         /* the most entries wins, then the first name */
         if (n && (n > best_count ||
                   (n == best_count && strcmp(name, best) < 0))) {
             best_count = n;
+            best_group = group;
             snprintf(best, sizeof(best), "%s", name);
             const char *label = h3_st_metadata(&block, "fused_label");
             snprintf(dit->fused_label, sizeof(dit->fused_label), "%s",
@@ -1884,8 +1894,8 @@ static int fused_find_dir(h3_dit *dit, const h3_lora_set *loras) {
     if (!*best) return 0;
     snprintf(dit->quantized_dir, sizeof(dit->quantized_dir), "%s/%s",
              component, best);
-    dit->quant_bits = 8;
-    dit->int4_group = 0;
+    dit->quant_bits = want_int4 ? 4 : 8;
+    dit->int4_group = want_int4 ? best_group : 0;
     dit->lora_fused = 1;
     dit->fused_count = best_count;
     dit->block_rest.entries = loras->entries + best_count;
@@ -2224,7 +2234,8 @@ static int load_core(h3_dit *dit, h3_dit_progress progress, void *opaque,
             !dit->keep_bf16_qkv && !dit->keep_bf16_attention_out &&
             !dit->lora_merge && !getenv("H3_EXPORT_INT8_DIR");
         fprintf(stderr, "h3: offline %s weights %s: %s\n",
-                dit->lora_fused ? "fused int8" :
+                dit->lora_fused ? (dit->quant_bits == 4 ? "fused int4" :
+                                   "fused int8") :
                 dit->quant_bits == 4 ? (dit->int4_group == 64 ?
                     "int4-g64" : "int4-g128") : "int8",
                 dit->quantized_dir, usable ? "on" :
@@ -2726,8 +2737,9 @@ static h3_dit *load_dit(const char *weight_directory,
                 !dit->keep_bf16_qkv && !dit->keep_bf16_attention_out &&
                 !dit->use_int8_row_fc2;
             if (usable && !dit->block_rest.count) {
-                fprintf(stderr, "h3: fused int8 %s (%s): on, LoRA in the "
+                fprintf(stderr, "h3: fused %s %s (%s): on, LoRA in the "
                         "transformer blocks skipped (already merged)\n",
+                        dit->quant_bits == 4 ? "int4" : "int8",
                         dit->quantized_dir, dit->fused_label);
                 dit->lora_merge = 0;
                 goto lora_flags_done;
