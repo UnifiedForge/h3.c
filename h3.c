@@ -148,7 +148,7 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
     if (!ref2va && !params->first_frame && !params->last_frame &&
         !params->guide_video && !params->history_video &&
         !params->init_video && !params->init_latent &&
-        !params->custom_sigmas) return key.text;
+        !params->custom_sigmas && !params->control_video) return key.text;
     if (!h3_key_append(&key, "|render=%dx%d|frames=%d|image-size=%d",
                        render_width, render_height, params->frames,
                        params->reference_image_size) ||
@@ -159,7 +159,12 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
         !h3_key_file(&key, "init", params->init_video) ||
         !h3_key_file(&key, "initlat", params->init_latent) ||
         !h3_key_append(&key, "|sigmas=%s",
-                       params->custom_sigmas ? params->custom_sigmas : "")) goto failed;
+                       params->custom_sigmas ? params->custom_sigmas : "") ||
+        !h3_key_file(&key, "control", params->control_video) ||
+        !h3_key_file(&key, "controlw", params->control_weights) ||
+        !h3_key_append(&key, "|control-scale=%.6g|control-end=%.6g",
+                       params->control_video ? params->control_scale : 0.0,
+                       params->control_video ? params->control_end : 0.0)) goto failed;
     for (size_t index = 0; index < params->reference_count; index++) {
         const h3_reference *reference = &params->references[index];
         if (!h3_key_append(&key, "|ref=%d:%d", reference->kind,
@@ -649,6 +654,29 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
                           "no references, guide or init");
         return 0;
     }
+    if (params->control_video) {
+        /* UnifiedForge controlnet: the branch reads the whole packed
+         * sequence row for row, so it cannot share it with a guide or
+         * carried history (their rows would need control rows the checkpoint
+         * never saw) nor with token reduction (blocks 4-30 run on pooled
+         * rows). */
+        if (params->guide_video || params->history_video) {
+            h3_set_error(ctx, "--control-video cannot be combined with "
+                              "--guide-video or --history-video");
+            return 0;
+        }
+        if (params->token_reduction) {
+            h3_set_error(ctx, "--control-video cannot be combined with "
+                              "--token-reduction yet");
+            return 0;
+        }
+        if (!(params->control_scale >= 0.0f && params->control_scale <= 2.0f) ||
+            !(params->control_end > 0.0f && params->control_end <= 1.0f)) {
+            h3_set_error(ctx, "control scale must be in [0,2] and control "
+                              "end in (0,1]");
+            return 0;
+        }
+    }
     size_t images = 0, videos = 0, audio_inputs = 0, visual = 0;
     for (size_t index = 0; index < params->reference_count; index++) {
         const h3_reference *reference = &params->references[index];
@@ -1060,6 +1088,70 @@ static int h3_prepend_guide(h3_ctx *ctx, const h3_params *params,
     *guide_latent_t = latent_t;
     fprintf(stderr, "h3: guide video %d frames -> %d latent frames\n",
             usable, latent_t);
+    return 1;
+}
+
+/* UnifiedForge controlnet: encode the control clip exactly like a guide
+ * (VideoX-Fun encode_control_video: ImageNet-normalized pixels, VAE posterior
+ * mean, normalized latents, 17-frame clips) but keep it clean: it is read by
+ * the control branch, never noised or packed. A short clip repeats its last
+ * latent frame (VideoX-Fun repeats the last pixel frame). Rows are the
+ * target's patch rows, [target_t * h/2 * w/2, 96]. */
+static int h3_encode_control(h3_ctx *ctx, const h3_params *params,
+                             h3_generation_progress *progress,
+                             const char *vae_path,
+                             int render_width, int render_height,
+                             int frame_count, int target_t,
+                             int latent_w, int latent_h,
+                             float **rows_out, size_t *elements_out) {
+    h3_video_latent latent;
+    int usable = 0;
+    *rows_out = NULL;
+    *elements_out = 0;
+    if (!h3_encode_clip_aligned(ctx, "control video", params->control_video,
+                                progress, vae_path, render_width,
+                                render_height, frame_count, latent_w,
+                                latent_h, &latent, &usable))
+        return 0;
+    size_t area = (size_t)latent_h * (size_t)latent_w;
+    float *values = latent.values;
+    if (latent.time < target_t) {
+        fprintf(stderr, "h3: control covers %d of %d frames; repeating its "
+                "last latent frame\n", usable, frame_count);
+        values = malloc(24 * (size_t)target_t * area * sizeof(*values));
+        if (!values) {
+            h3_video_latent_free(&latent);
+            h3_set_error(ctx, "out of memory padding the control latent");
+            return 0;
+        }
+        for (int channel = 0; channel < 24; channel++)
+            for (int t = 0; t < target_t; t++) {
+                int source = t < latent.time ? t : latent.time - 1;
+                memcpy(values + ((size_t)channel * target_t + t) * area,
+                       latent.values + ((size_t)channel * latent.time +
+                                        source) * area,
+                       area * sizeof(*values));
+            }
+    } else if (latent.time > target_t) {
+        h3_video_latent_free(&latent);
+        h3_set_error(ctx, "control latent is longer than the target");
+        return 0;
+    }
+    size_t span = (size_t)target_t * area / 4 * 96;
+    float *rows = malloc(span * sizeof(*rows));
+    int ok = rows && h3_dit_patchify_video(values, 24, target_t, latent_h,
+                                           latent_w, rows, span);
+    if (values != latent.values) free(values);
+    h3_video_latent_free(&latent);
+    if (!ok) {
+        free(rows);
+        h3_set_error(ctx, "cannot patchify the control latent");
+        return 0;
+    }
+    *rows_out = rows;
+    *elements_out = span;
+    fprintf(stderr, "h3: control video %d frames -> %d latent frames\n",
+            usable, target_t);
     return 1;
 }
 
@@ -1631,6 +1723,9 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     float *condition_video_rows = NULL;
     size_t condition_video_elements = 0;
     int guide_latent_t = 0;
+    float *control_rows = NULL;
+    size_t control_elements = 0;
+    char *control_weights = NULL;
     int history_latent_t = 0, history_audio_t = 0;
     double history_audio_offset = 0.0;
     float *condition_audio_rows = NULL;
@@ -2244,6 +2339,21 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                                 &history_audio_offset)) goto cleanup;
         conditioned = 1;
     }
+    if (params->control_video) {
+        control_weights = params->control_weights ?
+            strdup(params->control_weights) :
+            h3_path(ctx->model_dir,
+                    "../controlnet/h3_controlnet_union2_native.safetensors");
+        if (!control_weights) {
+            h3_set_error(ctx, "out of memory naming the control weights");
+            goto cleanup;
+        }
+        if (!h3_encode_control(ctx, params, &progress, vae_path,
+                               render_width, render_height,
+                               temporal.frame_count, temporal.video_t,
+                               latent_w, latent_h, &control_rows,
+                               &control_elements)) goto cleanup;
+    }
     if (progress.cancelled) goto cleanup;
 
     h3_layout_spec spec = {(int)text.tokens, temporal.video_t, latent_h,
@@ -2322,6 +2432,14 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             h3_dit_progress_bridge, &progress, detail, sizeof(detail));
     }
     if (!dit) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    /* UnifiedForge controlnet: attached per run, so a cached DiT never
+     * carries another run's control (or keeps one this run did not ask for). */
+    if (!h3_dit_set_control(dit, control_weights, control_rows,
+                            control_elements, params->control_scale,
+                            params->control_end, detail, sizeof(detail))) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
@@ -2609,6 +2727,8 @@ cleanup:
     free(presentation_timestamps);
     free(layout_references);
     free(condition_video_rows);
+    free(control_rows);
+    free(control_weights);
     free(condition_audio_rows);
     h3_text_embedding_free(&text);
     h3_layout_free(&layout);

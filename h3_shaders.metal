@@ -4079,6 +4079,27 @@ kernel void h3_add_bf16(device const ushort *left [[buffer(0)]],
                                   h3_bf16_to_f32(right[gid]));
 }
 
+/* UnifiedForge controlnet: out = left + scale * (right + bias[column]) over
+ * elements [offset, offset + count) of a row-major [rows, width] tensor. One
+ * kernel for both ends of the control branch: before_proj (c = x + W c + b,
+ * scale 1) and the zero-gated skip (hidden += scale * (W c + b)). */
+kernel void h3_add_scaled_bias_bf16(device const ushort *left [[buffer(0)]],
+                                    device const ushort *right [[buffer(1)]],
+                                    device const ushort *bias [[buffer(2)]],
+                                    device ushort *output [[buffer(3)]],
+                                    constant uint &offset [[buffer(4)]],
+                                    constant uint &count [[buffer(5)]],
+                                    constant uint &width [[buffer(6)]],
+                                    constant float &scale [[buffer(7)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    uint index = offset + gid;
+    float branch = h3_bf16_to_f32(h3_f32_to_bf16(
+        h3_bf16_to_f32(right[index]) + h3_bf16_to_f32(bias[index % width])));
+    output[index] = h3_f32_to_bf16(h3_bf16_to_f32(left[index]) +
+                                   scale * branch);
+}
+
 kernel void h3_sub_bf16(device const ushort *left [[buffer(0)]],
                          device const ushort *right [[buffer(1)]],
                          device ushort *output [[buffer(2)]],

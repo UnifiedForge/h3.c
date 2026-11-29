@@ -559,6 +559,12 @@ int h3_gpu_gqa_causal_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
 int h3_gpu_add_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                     const h3_gpu_tensor *left, const h3_gpu_tensor *right,
                     uint32_t elements);
+/* output = left + scale * (right + bias[col]) on [offset, offset+count). */
+int h3_gpu_add_scaled_bias_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                                const h3_gpu_tensor *left,
+                                const h3_gpu_tensor *right,
+                                const h3_gpu_tensor *bias, size_t offset,
+                                size_t count, uint32_t width, float scale);
 int h3_gpu_sub_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                     const h3_gpu_tensor *left, const h3_gpu_tensor *right,
                     uint32_t elements);

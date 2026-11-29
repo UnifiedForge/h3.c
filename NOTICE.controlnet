@@ -1,0 +1,21 @@
+UnifiedForge controlnet port
+============================
+
+The control branch in h3_dit.c (control_prepare / control_inject /
+h3_dit_set_control), h3_dit_schedule_set_control, h3_encode_control in h3.c
+and tools/convert_controlnet.py port the logic of
+
+  VideoX-Fun — videox_fun/models/minimax_h3_transformer3d_control.py,
+  videox_fun/pipeline/pipeline_minimax_h3_control.py,
+  videox_fun/models/minimax_h3_conversion.py
+  Copyright (c) Alibaba PAI / aigc-apps, https://github.com/aigc-apps/VideoX-Fun
+  Licensed under the Apache License, Version 2.0 (commit 98fffa9, 2026-11-24).
+
+No VideoX-Fun source file is copied; the code here is a C re-implementation.
+
+The weights the branch reads, MiniMax-H3-Fun-Controlnet-Union-2.0
+(alibaba-pai), are a derivative of MiniMax H3:
+  MiniMax H3 is licensed under the MiniMax H3 Community License Agreement,
+  Copyright © 2026 MiniMax. All Rights Reserved.
+They are not part of this repository and must not be redistributed here,
+converted or not.

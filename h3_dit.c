@@ -175,6 +175,21 @@ struct h3_dit {
     h3_gpu_tensor *audio_patch_b;
     h3_dit_block blocks[H3_DIT_BLOCKS];
     h3_dit_block stream_slots[2];
+    /* UnifiedForge controlnet (MiniMax-H3-Fun-Controlnet-Union-2.0, port of
+     * VideoX-Fun's MiniMaxH3ControlTransformer3DModel, Apache-2.0). */
+    h3_weight_store *control_store;
+    unsigned control_count;
+    unsigned control_places[H3_DIT_CONTROL_MAX];
+    h3_dit_block control_blocks[H3_DIT_CONTROL_MAX];
+    h3_gpu_tensor *control_before_w, *control_before_b;
+    h3_gpu_tensor *control_after_w[H3_DIT_CONTROL_MAX];
+    h3_gpu_tensor *control_after_b[H3_DIT_CONTROL_MAX];
+    h3_gpu_tensor *control_embeds;  /* [video_rows, HIDDEN], fixed per run */
+    h3_gpu_tensor *control_stream;  /* c: [sequence, HIDDEN] */
+    h3_gpu_tensor *control_hint;    /* after_proj(c) / before_proj scratch */
+    const h3_gpu_tensor *control_modulation; /* run_block override */
+    float control_scale;
+    int control_steps;              /* steps 0..control_steps-1 run it */
     h3_dit_stream_layer stream_layers[H3_DIT_BLOCKS];
     unsigned stream_ready_layer;
     unsigned stream_ready_slot;
@@ -3073,8 +3088,9 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                      int *next_attention_adaln_ready,
                      int *next_attention_input_quantized,
                      char *error, size_t error_size) {
-    const h3_gpu_tensor *modulation = h3_dit_schedule_block(dit->schedule,
-                                                            index);
+    const h3_gpu_tensor *modulation = dit->control_modulation ?
+        dit->control_modulation :
+        h3_dit_schedule_block(dit->schedule, index);
     h3_gpu_tensor *row_map = dit->token_reduction_active ?
         dit->reduced_row_maps[step] : dit->row_maps[step];
     h3_gpu_tensor *rope_cos = dit->token_reduction_active ?
@@ -3337,6 +3353,265 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     return 1;
 }
 
+/* ---- UnifiedForge controlnet ---------------------------------------------
+ * Port of VideoX-Fun MiniMaxH3ControlTransformer3DModel (Apache-2.0,
+ * aigc-apps/VideoX-Fun, see NOTICE.controlnet). The control stream c is the
+ * packed input with control_proj_in(control latent) in the target video rows;
+ * control block 0 re-bases it as c = before_proj(c) + x, every control block
+ * n is a plain DiT block with its own weights and AdaLN table, and its
+ * after_proj(c) is added to the main hidden state right after main block
+ * control_places[n]. control_apply_audio=false: no skip on audio rows; ours,
+ * on top: none on condition/reference rows either (VideoX-Fun trained t2va,
+ * which has none), so the references stay what Ref2VA saw. */
+static void control_free(h3_dit *dit) {
+    for (unsigned n = 0; n < H3_DIT_CONTROL_MAX; n++) {
+        free_block(&dit->control_blocks[n]);
+        free_tensor(&dit->control_after_w[n]);
+        free_tensor(&dit->control_after_b[n]);
+    }
+    free_tensor(&dit->control_before_w);
+    free_tensor(&dit->control_before_b);
+    free_tensor(&dit->control_embeds);
+    free_tensor(&dit->control_stream);
+    free_tensor(&dit->control_hint);
+    if (dit->control_store) h3_weight_store_free(dit->control_store);
+    dit->control_store = NULL;
+    dit->control_count = 0;
+    dit->control_steps = 0;
+    dit->control_modulation = NULL;
+    if (dit->schedule)
+        (void)h3_dit_schedule_set_control(dit->schedule, NULL, 0, NULL, 0);
+}
+
+static int control_place_index(const h3_dit *dit, unsigned block) {
+    for (unsigned n = 0; n < dit->control_count; n++)
+        if (dit->control_places[n] == block) return (int)n;
+    return -1;
+}
+
+int h3_dit_set_control(h3_dit *dit, const char *weights_path,
+                       const float *control_rows, size_t control_elements,
+                       float scale, float end_fraction,
+                       char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    control_free(dit);
+    if (!control_rows) return 1;
+    if (!weights_path) {
+        fail(error, error_size, "control video needs control weights");
+        return 0;
+    }
+    if (dit->token_reduction) {
+        fail(error, error_size, "control cannot run with token reduction");
+        return 0;
+    }
+    size_t target_rows = 0;
+    for (size_t i = 0; i < dit->layout.segment_count; i++)
+        if (dit->layout.segments[i].kind == H3_SEG_VIDEO)
+            target_rows += dit->layout.segments[i].stop -
+                           dit->layout.segments[i].start;
+    if (target_rows != dit->video_rows ||
+        control_elements != (size_t)dit->video_rows * VIDEO_PATCH) {
+        fail(error, error_size, "control rows (%zu) do not cover the %u "
+             "target video rows", control_elements / VIDEO_PATCH,
+             dit->video_rows);
+        return 0;
+    }
+    /* The store opens a directory: the native file's own folder. */
+    char directory[1024];
+    snprintf(directory, sizeof(directory), "%s", weights_path);
+    struct stat status;
+    if (stat(directory, &status) == 0 && !S_ISDIR(status.st_mode)) {
+        char *slash = strrchr(directory, '/');
+        if (slash) *slash = '\0'; else snprintf(directory, sizeof(directory), ".");
+    }
+    char detail[512];
+    dit->control_store = h3_weight_store_open(directory, detail,
+                                              sizeof(detail));
+    if (!dit->control_store) {
+        fail(error, error_size, "control weights %s: %s", directory, detail);
+        return 0;
+    }
+    unsigned count = 0;
+    while (count < H3_DIT_CONTROL_MAX) {
+        char name[96];
+        snprintf(name, sizeof(name), "control_blocks.%u.attn.qkv_proj.weight",
+                 count);
+        if (!h3_weight_find(dit->control_store, name, NULL)) break;
+        count++;
+    }
+    if (!count || !h3_weight_find(dit->control_store,
+                                  "control_blocks.0.before_proj.weight", NULL)) {
+        fail(error, error_size, "%s holds no native control blocks (run "
+             "convert_controlnet.py)", directory);
+        control_free(dit);
+        return 0;
+    }
+    /* Union-2.0 places: 0,5,...,45 (control_blocks_places of the v2
+     * post_norm config); n-th block feeds the n-th place. */
+    for (unsigned n = 0; n < count; n++)
+        dit->control_places[n] = n * (H3_DIT_BLOCKS / count);
+    /* Load through the main helpers: swap in the control store, no LoRA
+     * (adapters target the main stack only). */
+    h3_weight_store *main_store = dit->weights;
+    const h3_lora_set *main_loras = dit->loras;
+    dit->weights = dit->control_store;
+    dit->loras = NULL;
+    int ok = 1;
+    for (unsigned n = 0; ok && n < count; n++) {
+        char prefix[64], name[96];
+        snprintf(prefix, sizeof(prefix), "control_blocks.%u.", n);
+        ok = load_block(dit, &dit->control_blocks[n], prefix,
+                        error, error_size) &&
+            (!dit->int8_mlp || quantize_block_mlp(
+                dit, &dit->control_blocks[n], error, error_size)) &&
+            (!dit->int8_qkv || quantize_block_qkv(
+                dit, &dit->control_blocks[n], error, error_size)) &&
+            (!dit->int8_attention_out || quantize_block_attention_out(
+                dit, &dit->control_blocks[n], error, error_size));
+        if (!ok) break;
+        snprintf(name, sizeof(name), "%safter_proj.weight", prefix);
+        dit->control_after_w[n] = bf2(dit, name, HIDDEN, HIDDEN,
+                                      error, error_size);
+        snprintf(name, sizeof(name), "%safter_proj.bias", prefix);
+        dit->control_after_b[n] = dit->control_after_w[n] ?
+            bf1(dit, name, HIDDEN, error, error_size) : NULL;
+        ok = dit->control_after_w[n] && dit->control_after_b[n];
+    }
+    h3_gpu_tensor *proj_w = NULL, *proj_b = NULL, *input = NULL;
+    if (ok) {
+        dit->control_before_w = bf2(dit, "control_blocks.0.before_proj.weight",
+                                    HIDDEN, HIDDEN, error, error_size);
+        dit->control_before_b = dit->control_before_w ?
+            bf1(dit, "control_blocks.0.before_proj.bias", HIDDEN,
+                error, error_size) : NULL;
+        proj_w = dit->control_before_b ?
+            f2(dit, "control_proj_in.weight", HIDDEN, VIDEO_PATCH,
+               error, error_size) : NULL;
+        proj_b = proj_w ? f1(dit, "control_proj_in.bias", HIDDEN,
+                             error, error_size) : NULL;
+        ok = proj_b != NULL;
+    }
+    dit->weights = main_store;
+    dit->loras = main_loras;
+    if (ok) {
+        input = h3_gpu_tensor_from_f32(dit->gpu, control_rows,
+                                       control_elements);
+        dit->control_embeds = h3_gpu_tensor_new_bf16(
+            dit->gpu, (size_t)dit->video_rows * HIDDEN);
+        dit->control_stream = h3_gpu_tensor_new_bf16(
+            dit->gpu, (size_t)dit->sequence * HIDDEN);
+        dit->control_hint = h3_gpu_tensor_new_bf16(
+            dit->gpu, (size_t)dit->sequence * HIDDEN);
+        ok = input && dit->control_embeds && dit->control_stream &&
+             dit->control_hint;
+        if (!ok)
+            fail(error, error_size, "cannot allocate control buffers: %s",
+                 h3_gpu_error(dit->gpu));
+    }
+    /* control_proj_in runs in F32 and rounds to BF16, as VideoX-Fun keeps it
+     * in fp32 (_keep_in_fp32_modules) and casts to the packed dtype. */
+    ok = ok &&
+        gpu_op(dit, h3_gpu_begin(dit->gpu), error, error_size,
+               "begin control projection") &&
+        gpu_op(dit, h3_gpu_patch_linear_bf16(
+            dit->gpu, dit->control_embeds, input, proj_w, proj_b,
+            dit->video_rows, VIDEO_PATCH, HIDDEN), error, error_size,
+            "control patch projection") &&
+        gpu_op(dit, h3_gpu_submit(dit->gpu), error, error_size,
+               "control patch projection");
+    free_tensor(&input);
+    free_tensor(&proj_w);
+    free_tensor(&proj_b);
+    if (ok) {
+        dit->control_count = count;
+        ok = h3_dit_schedule_set_control(dit->schedule, dit->control_store,
+                                         count, error, error_size);
+    }
+    if (!ok) {
+        control_free(dit);
+        return 0;
+    }
+    int steps = h3_dit_schedule_steps(dit->schedule);
+    int control_steps = (int)ceil((double)end_fraction * steps - 1e-6);
+    if (control_steps < 1) control_steps = 1;
+    if (control_steps > steps) control_steps = steps;
+    dit->control_steps = control_steps;
+    dit->control_scale = scale;
+    fprintf(stderr, "h3: control: %u blocks at layers 0..%u step %u, scale "
+            "%.3g, steps 1-%d of %d%s\n", count, dit->control_places[count - 1],
+            H3_DIT_BLOCKS / count, scale, control_steps, steps,
+            dit->int8_mlp ? ", int8" : ", BF16");
+    return 1;
+}
+
+/* c = before_proj(c) + x, with c = x outside the target video rows. */
+static int control_prepare(h3_dit *dit, char *error, size_t error_size) {
+#define OP(call, label) do {                                                    \
+    if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
+} while (0)
+    size_t elements = (size_t)dit->sequence * HIDDEN;
+    OP(h3_gpu_copy_bf16(dit->gpu, dit->control_stream, 0, dit->hidden, 0,
+                        elements), "control stream from packed input");
+    size_t offset = 0;
+    for (size_t i = 0; i < dit->layout.segment_count; i++) {
+        const h3_segment *segment = &dit->layout.segments[i];
+        if (segment->kind != H3_SEG_VIDEO) continue;
+        size_t rows = segment->stop - segment->start;
+        OP(h3_gpu_copy_bf16(dit->gpu, dit->control_stream,
+                            segment->start * HIDDEN, dit->control_embeds,
+                            offset * HIDDEN, rows * HIDDEN),
+           "control rows into the stream");
+        offset += rows;
+    }
+    OP(h3_gpu_linear_bf16(dit->gpu, dit->control_hint, dit->control_stream,
+                          dit->control_before_w, NULL, dit->sequence, HIDDEN,
+                          HIDDEN), "control before_proj");
+    OP(h3_gpu_add_scaled_bias_bf16(dit->gpu, dit->control_stream, dit->hidden,
+                                   dit->control_hint, dit->control_before_b,
+                                   0, elements, HIDDEN, 1.0f),
+       "control re-base on the packed input");
+    return 1;
+#undef OP
+}
+
+/* Run control block n on c, then hidden += scale * after_proj(c) on the text
+ * and target video rows. Called right after main block control_places[n]. */
+static int control_inject(h3_dit *dit, unsigned n, int step,
+                          char *error, size_t error_size) {
+#define OP(call, label) do {                                                    \
+    if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
+} while (0)
+    h3_gpu_tensor *main_hidden = dit->hidden;
+    int carried_adaln = 0, carried_quantized = 0;
+    dit->hidden = dit->control_stream;
+    dit->control_modulation = h3_dit_schedule_control(dit->schedule, n);
+    int ok = dit->control_modulation && run_block(
+        dit, dit->control_places[n], step, &dit->control_blocks[n], 0, 0, 0,
+        0, &carried_adaln, &carried_quantized, error, error_size);
+    dit->control_modulation = NULL;
+    dit->hidden = main_hidden;
+    if (!ok) {
+        if (!error || !*error) fail(error, error_size, "control block %u", n);
+        return 0;
+    }
+    OP(h3_gpu_linear_bf16(dit->gpu, dit->control_hint, dit->control_stream,
+                          dit->control_after_w[n], NULL, dit->sequence, HIDDEN,
+                          HIDDEN), "control after_proj");
+    for (size_t i = 0; i < dit->layout.segment_count; i++) {
+        const h3_segment *segment = &dit->layout.segments[i];
+        if (segment->kind != H3_SEG_TEXT && segment->kind != H3_SEG_VIDEO)
+            continue;
+        OP(h3_gpu_add_scaled_bias_bf16(
+            dit->gpu, dit->hidden, dit->hidden, dit->control_hint,
+            dit->control_after_b[n], segment->start * HIDDEN,
+            (segment->stop - segment->start) * HIDDEN, HIDDEN,
+            dit->control_scale), "control skip");
+    }
+    return 1;
+#undef OP
+}
+
 static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                           int disable_command_split, char *error,
                           size_t error_size) {
@@ -3492,6 +3767,9 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         OP(h3_gpu_copy_bf16(dit->gpu, dit->core_input, 0, dit->hidden, 0,
                             hidden_elements), "save DiT core input");
     if (evaluate_core) {
+        int control_now = dit->control_count && step < dit->control_steps &&
+            dit->control_scale > 0.0f;
+        if (control_now && !control_prepare(dit, error, error_size)) return 0;
         unsigned command_blocks = disable_command_split
             ? 0 : command_block_interval(dit);
         if (dit->ssd_streaming) command_blocks = 0;
@@ -3525,12 +3803,20 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 } else if (!leave_token_reduction(
                                dit, error, error_size)) return 0;
             }
-            if (!dit->block_active[block]) continue;
+            int control_n = control_now ? control_place_index(dit, block) : -1;
+            if (!dit->block_active[block]) {
+                if (control_n >= 0 && !control_inject(
+                        dit, (unsigned)control_n, step, error, error_size))
+                    return 0;
+                continue;
+            }
             unsigned next_block = block + 1;
             int next_is_token_boundary = use_token_reduction &&
                 (next_block == dit->token_reduction_begin ||
                  next_block == token_reduction_end);
-            int fuse_next_attention =
+            /* A control skip lands between this block and the next one's
+             * AdaLN, so that pair cannot be fused. */
+            int fuse_next_attention = control_n < 0 &&
                 !getenv("H3_DISABLE_FUSED_CROSS_BLOCK_ADALN") &&
                 next_block < H3_DIT_BLOCKS &&
                 dit->block_active[next_block] && !next_is_token_boundary;
@@ -3645,6 +3931,9 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 OP(h3_gpu_begin(dit->gpu),
                    "continue after streamed DiT block");
             }
+            if (control_n >= 0 && !control_inject(
+                    dit, (unsigned)control_n, step, error, error_size))
+                return 0;
         }
         if (use_token_reduction &&
             token_reduction_end == H3_DIT_BLOCKS &&
@@ -4577,6 +4866,7 @@ int h3_dit_denoise_euler(h3_dit *dit, float *video_latent,
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
+    control_free(dit);
     for (int i = 0; i < dit->pdd_steps; i++) {
         h3_gpu_tensor_free(dit->pdd_w[i]);
         h3_gpu_tensor_free(dit->pdd_b[i]);

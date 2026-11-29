@@ -27,6 +27,10 @@ struct h3_dit_schedule {
     uint32_t *audio_condition_rows;
     h3_gpu_tensor *blocks[H3_DIT_BLOCKS];
     h3_gpu_tensor *final;
+    /* UnifiedForge controlnet: the timestep features the tables were
+     * projected from, kept so control blocks can project theirs later. */
+    h3_gpu_tensor *time;
+    h3_gpu_tensor *control[H3_DIT_CONTROL_MAX];
 };
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
@@ -787,7 +791,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     adaln_cache_writer_close(&cache_writer, times, schedule->time_rows, 1);
 finished:
     free_adaln_scratch(&scratch);
-    h3_gpu_tensor_free(time);
+    schedule->time = time;
     free(times);
     return schedule;
 
@@ -806,6 +810,9 @@ void h3_dit_schedule_free(h3_dit_schedule *schedule) {
     for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
         h3_gpu_tensor_free(schedule->blocks[block]);
     h3_gpu_tensor_free(schedule->final);
+    h3_gpu_tensor_free(schedule->time);
+    for (unsigned block = 0; block < H3_DIT_CONTROL_MAX; block++)
+        h3_gpu_tensor_free(schedule->control[block]);
     free(schedule->video_rows);
     free(schedule->audio_rows);
     free(schedule->visual_condition_rows);
@@ -848,6 +855,64 @@ uint32_t h3_dit_schedule_audio_condition_row(
 const h3_gpu_tensor *h3_dit_schedule_block(const h3_dit_schedule *schedule,
                                            unsigned block) {
     return schedule && block < H3_DIT_BLOCKS ? schedule->blocks[block] : NULL;
+}
+
+const h3_gpu_tensor *h3_dit_schedule_control(const h3_dit_schedule *schedule,
+                                             unsigned block) {
+    return schedule && block < H3_DIT_CONTROL_MAX ? schedule->control[block]
+                                                  : NULL;
+}
+
+/* UnifiedForge controlnet: project each control block's own adaln_proj
+ * against the same timestep rows as the main blocks, so a control block reads
+ * its modulation through the main row maps. No LoRA (adapters target the main
+ * stack only, as VideoX-Fun's merge does) and no disk cache (10 small
+ * projections). Replaces tables of an earlier call. */
+int h3_dit_schedule_set_control(h3_dit_schedule *schedule,
+                                const h3_weight_store *weights,
+                                unsigned count, char *error,
+                                size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    for (unsigned block = 0; block < H3_DIT_CONTROL_MAX; block++) {
+        h3_gpu_tensor_free(schedule->control[block]);
+        schedule->control[block] = NULL;
+    }
+    if (!count) return 1;
+    if (!weights || count > H3_DIT_CONTROL_MAX || !schedule->time) {
+        fail(error, error_size, "invalid control AdaLN arguments");
+        return 0;
+    }
+    h3_gpu *gpu = schedule->gpu;
+    for (unsigned block = 0; block < count; block++) {
+        char weight_name[128], bias_name[128];
+        snprintf(weight_name, sizeof(weight_name),
+                 "control_blocks.%u.adaln_proj.linear.weight", block);
+        snprintf(bias_name, sizeof(bias_name),
+                 "control_blocks.%u.adaln_proj.linear.bias", block);
+        h3_gpu_tensor *weight = weight_bf16_2d(
+            weights, gpu, weight_name, BLOCK_OUTPUT, H3_DIT_TIME_DIM,
+            error, error_size);
+        h3_gpu_tensor *bias = weight_bf16_1d(
+            weights, gpu, bias_name, BLOCK_OUTPUT, error, error_size);
+        schedule->control[block] = h3_gpu_tensor_new_bf16(
+            gpu, (size_t)schedule->time_rows * BLOCK_OUTPUT);
+        int ok = weight && bias && schedule->control[block] &&
+            gpu_op(gpu, h3_gpu_begin(gpu), error, error_size,
+                   "control AdaLN") &&
+            gpu_op(gpu, h3_gpu_linear_bf16(
+                gpu, schedule->control[block], schedule->time, weight, bias,
+                schedule->time_rows, H3_DIT_TIME_DIM, BLOCK_OUTPUT),
+                error, error_size, "control AdaLN projection") &&
+            gpu_op(gpu, h3_gpu_submit(gpu), error, error_size,
+                   "control AdaLN");
+        if (!ok && (!error || !*error))
+            fail(error, error_size, "cannot allocate control AdaLN %u: %s",
+                 block, h3_gpu_error(gpu));
+        free_tensor(&weight);
+        free_tensor(&bias);
+        if (!ok) return 0;
+    }
+    return 1;
 }
 
 double h3_dit_schedule_gate_score(const h3_dit_schedule *schedule,

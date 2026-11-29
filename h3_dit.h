@@ -101,6 +101,16 @@ void h3_dit_set_renoise(h3_dit *dit, int enabled, uint64_t seed);
 int h3_dit_set_resume(h3_dit *dit, const char *path, const char *key,
                       const h3_resume_state *state);
 
+/* UnifiedForge controlnet: attach MiniMax-H3-Fun-Controlnet-Union-2.0 for
+ * the next run (NULL control_rows detaches). control_rows are the target's
+ * patch rows of the clean control latent, [video_rows, 96]; weights_path is
+ * the native file (or its folder). scale is control_context_scale, the branch
+ * runs on the first ceil(end_fraction * steps) steps. */
+int h3_dit_set_control(h3_dit *dit, const char *weights_path,
+                       const float *control_rows, size_t control_elements,
+                       float scale, float end_fraction,
+                       char *error, size_t error_size);
+
 size_t h3_dit_video_elements(const h3_dit *dit);
 
 /* h3image: load MiniMax-H3-Image per-step output heads (PDD,

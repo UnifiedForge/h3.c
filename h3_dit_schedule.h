@@ -14,6 +14,7 @@
 #define H3_DIT_TIME_DIM 2688u
 #define H3_DIT_MODALITIES 3u
 #define H3_DIT_ADALN_SLOTS 6u
+#define H3_DIT_CONTROL_MAX 10u
 
 typedef struct h3_dit_schedule h3_dit_schedule;
 
@@ -52,6 +53,13 @@ double h3_dit_schedule_gate_score(const h3_dit_schedule *schedule,
 void h3_dit_schedule_prune(h3_dit_schedule *schedule,
                            const uint8_t *active_blocks, size_t count);
 const h3_gpu_tensor *h3_dit_schedule_final(const h3_dit_schedule *schedule);
+/* UnifiedForge controlnet: AdaLN tables of the control blocks. */
+int h3_dit_schedule_set_control(h3_dit_schedule *schedule,
+                                const h3_weight_store *weights,
+                                unsigned count, char *error,
+                                size_t error_size);
+const h3_gpu_tensor *h3_dit_schedule_control(const h3_dit_schedule *schedule,
+                                             unsigned block);
 
 /* Build the row map consumed by the fused AdaLN/gate kernels. text_tags may be
  * NULL (all tag 1), or one tag per text row. Qwen vision presentation spans use

@@ -57,6 +57,13 @@ static void usage(const char *program) {
         "                         with --first-frame = the hand-over frame)\n"
         "      --guide-video PATH Aligned source-video guide on the Ref2VA DiT\n"
         "                         (for guide-trained LoRAs)\n"
+        "      --control-video PATH ControlNet-Union-2.0 clip (pose skeleton, depth,\n"
+        "                         canny...) on the target canvas\n"
+        "      --control-weights PATH Native control weights (default\n"
+        "                         <model>/../controlnet/h3_controlnet_union2_native.safetensors)\n"
+        "      --control-scale X  Control skip strength 0..2 (default 0.8)\n"
+        "      --control-end F    Fraction of steps with control (default 0.6)\n"
+        "      --control-mode M   pose|depth|canny|hed|mlsd|scribble|layout|gray\n"
         "      --init-video PATH  Refine pass: start from this clip renoised\n"
         "                         to the first sigma (with --sigmas)\n"
         "      --sigmas LIST      Explicit video sigmas, e.g. 0.909375,0.857143,\n"
@@ -309,7 +316,7 @@ int main(int argc, char **argv) {
            OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
            OPT_REF_AUDIO, OPT_LORA, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM,
-           OPT_RESUME, OPT_PROFILE, OPT_INFO, OPT_GUIDE_VIDEO, OPT_INIT_VIDEO, OPT_SIGMAS, OPT_INIT_LATENT, OPT_SAVE_LATENT, OPT_ENCODE_LATENT, OPT_NO_VIDEO_DECODE, OPT_SAMPLER, OPT_HISTORY_VIDEO, OPT_IMAGE_MODEL, OPT_NOISE_FILE };
+           OPT_RESUME, OPT_PROFILE, OPT_INFO, OPT_GUIDE_VIDEO, OPT_INIT_VIDEO, OPT_SIGMAS, OPT_INIT_LATENT, OPT_SAVE_LATENT, OPT_ENCODE_LATENT, OPT_NO_VIDEO_DECODE, OPT_SAMPLER, OPT_HISTORY_VIDEO, OPT_IMAGE_MODEL, OPT_NOISE_FILE, OPT_CONTROL_VIDEO, OPT_CONTROL_WEIGHTS, OPT_CONTROL_SCALE, OPT_CONTROL_END, OPT_CONTROL_MODE };
     static const struct option options[] = {
         {"model-dir", required_argument, NULL, 'd'},
         {"prompt", required_argument, NULL, 'p'},
@@ -360,6 +367,11 @@ int main(int argc, char **argv) {
         {"lora", required_argument, NULL, OPT_LORA},
         {"resume", required_argument, NULL, OPT_RESUME},
         {"guide-video", required_argument, NULL, OPT_GUIDE_VIDEO},
+        {"control-video", required_argument, NULL, OPT_CONTROL_VIDEO},
+        {"control-weights", required_argument, NULL, OPT_CONTROL_WEIGHTS},
+        {"control-scale", required_argument, NULL, OPT_CONTROL_SCALE},
+        {"control-end", required_argument, NULL, OPT_CONTROL_END},
+        {"control-mode", required_argument, NULL, OPT_CONTROL_MODE},
         {"history-video", required_argument, NULL, OPT_HISTORY_VIDEO},
         {"init-video", required_argument, NULL, OPT_INIT_VIDEO},
         {"sigmas", required_argument, NULL, OPT_SIGMAS},
@@ -382,6 +394,8 @@ int main(int argc, char **argv) {
     const char *prompt = NULL;
     const char *output = "outputs/h3.mp4";
     h3_params params = H3_PARAMS_DEFAULT;
+    params.control_scale = 0.8f;
+    params.control_end = 0.6f;
     const char *encode_latent_out = NULL;
     h3_reference references[H3_CLI_MAX_REFERENCES];
     size_t reference_count = 0;
@@ -541,6 +555,35 @@ int main(int argc, char **argv) {
             case OPT_NO_VIDEO_DECODE: params.skip_video_decode = 1; break;
             case OPT_IMAGE_MODEL: params.image_model = optarg; break;
             case OPT_NOISE_FILE: params.noise_file = optarg; break;
+            case OPT_CONTROL_VIDEO: params.control_video = optarg; break;
+            case OPT_CONTROL_WEIGHTS: params.control_weights = optarg; break;
+            case OPT_CONTROL_SCALE:
+            case OPT_CONTROL_END: {
+                char *end = NULL;
+                double value = strtod(optarg, &end);
+                int is_scale = option == OPT_CONTROL_SCALE;
+                if (!end || *end || !isfinite(value) ||
+                    (is_scale ? (value < 0.0 || value > 2.0) :
+                                (value <= 0.0 || value > 1.0))) {
+                    fprintf(stderr, "h3: invalid --control-%s: %s\n",
+                            is_scale ? "scale" : "end", optarg);
+                    return 2;
+                }
+                if (is_scale) params.control_scale = (float)value;
+                else params.control_end = (float)value;
+                break;
+            }
+            case OPT_CONTROL_MODE:
+                /* One union checkpoint serves every condition; the mode only
+                 * documents what the control clip holds. */
+                if (strcmp(optarg, "pose") && strcmp(optarg, "depth") &&
+                    strcmp(optarg, "canny") && strcmp(optarg, "hed") &&
+                    strcmp(optarg, "mlsd") && strcmp(optarg, "scribble") &&
+                    strcmp(optarg, "layout") && strcmp(optarg, "gray")) {
+                    fprintf(stderr, "h3: unknown --control-mode %s\n", optarg);
+                    return 2;
+                }
+                break;
             case OPT_SAMPLER:
                 if (!strcmp(optarg, "renoise")) params.sampler_renoise = 1;
                 else if (!strcmp(optarg, "euler")) params.sampler_renoise = 0;

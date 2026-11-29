@@ -4597,6 +4597,37 @@ int h3_gpu_add_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
+int h3_gpu_add_scaled_bias_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                                const h3_gpu_tensor *left,
+                                const h3_gpu_tensor *right,
+                                const h3_gpu_tensor *bias, size_t offset,
+                                size_t count, uint32_t width, float scale) {
+    H3GPU *gpu = GPU(opaque);
+    size_t end = offset + count;
+    if (!width || end < offset || end > UINT32_MAX ||
+        !h3_gpu_require_bf16(gpu, left, end, @"scaled add left") ||
+        !h3_gpu_require_bf16(gpu, right, end, @"scaled add right") ||
+        !h3_gpu_require_bf16(gpu, output, end, @"scaled add output") ||
+        !h3_gpu_require_bf16(gpu, bias, width, @"scaled add bias")) {
+        if (!width || end < offset || end > UINT32_MAX)
+            h3_gpu_set_error(gpu, @"scaled add range out of bounds");
+        return 0;
+    }
+    if (!count) return 1;
+    uint32_t start = (uint32_t)offset, elements = (uint32_t)count;
+    return h3_gpu_dispatch_1d(gpu, @"h3_add_scaled_bias_bf16", elements,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(left).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(right).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&start length:sizeof(start) atIndex:4];
+            [encoder setBytes:&elements length:sizeof(elements) atIndex:5];
+            [encoder setBytes:&width length:sizeof(width) atIndex:6];
+            [encoder setBytes:&scale length:sizeof(scale) atIndex:7];
+        });
+}
+
 int h3_gpu_sub_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                     const h3_gpu_tensor *left, const h3_gpu_tensor *right,
                     uint32_t elements) {

@@ -184,6 +184,16 @@ typedef struct {
     /* h3image: start from this noise (raw little-endian F32, the latent
      * [24,1,H/16,W/16] channel-major) instead of the seeded draw. */
     const char *noise_file;
+    /* UnifiedForge controlnet: MiniMax-H3-Fun-Controlnet-Union-2.0 (VideoX-Fun,
+     * Apache-2.0 code; weights MiniMax H3 Community License). The control clip
+     * (pose skeleton, depth, ...) is VAE-encoded on the target canvas like a
+     * guide, but never enters the packed sequence: 10 control blocks read it and
+     * add zero-gated skips after DiT blocks 0,5,...,45. Weights: the native
+     * file from Claude_outputs/controlnet/convert_controlnet.py. */
+    const char *control_video;
+    const char *control_weights;
+    float control_scale; /* skip multiplier (control_context_scale), 0..1.5 */
+    float control_end;   /* fraction of the steps that run the branch, (0,1] */
 } h3_params;
 
 #define H3_PARAMS_DEFAULT { \
