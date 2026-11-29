@@ -60,6 +60,7 @@ int h3_dit_schedule_set_control(h3_dit_schedule *schedule,
                                 size_t error_size);
 const h3_gpu_tensor *h3_dit_schedule_control(const h3_dit_schedule *schedule,
                                              unsigned block);
+const h3_gpu_tensor *h3_dit_schedule_time(const h3_dit_schedule *schedule);
 
 /* Build the row map consumed by the fused AdaLN/gate kernels. text_tags may be
  * NULL (all tag 1), or one tag per text row. Qwen vision presentation spans use

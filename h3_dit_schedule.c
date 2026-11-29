@@ -857,6 +857,10 @@ const h3_gpu_tensor *h3_dit_schedule_block(const h3_dit_schedule *schedule,
     return schedule && block < H3_DIT_BLOCKS ? schedule->blocks[block] : NULL;
 }
 
+const h3_gpu_tensor *h3_dit_schedule_time(const h3_dit_schedule *schedule) {
+    return schedule ? schedule->time : NULL;
+}
+
 const h3_gpu_tensor *h3_dit_schedule_control(const h3_dit_schedule *schedule,
                                              unsigned block) {
     return schedule && block < H3_DIT_CONTROL_MAX ? schedule->control[block]

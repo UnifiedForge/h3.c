@@ -190,6 +190,10 @@ struct h3_dit {
     const h3_gpu_tensor *control_modulation; /* run_block override */
     float control_scale;
     int control_steps;              /* steps 0..control_steps-1 run it */
+    /* H3_CONTROL_DUMP=<dir>: step-0 tensors for the reference check
+     * (Claude_outputs/controlnet/reference_check.py). */
+    uint32_t *dump_row_map;
+    int control_dumping, control_dumped;
     h3_dit_stream_layer stream_layers[H3_DIT_BLOCKS];
     unsigned stream_ready_layer;
     unsigned stream_ready_slot;
@@ -1368,6 +1372,12 @@ static int prepare_maps(h3_dit *dit, const h3_text_embedding *text,
             fail(error, error_size, "cannot construct modulation row map");
             free(rows); free(reduced); free(audio); free(video);
             return 0;
+        }
+        if (step == 0 && getenv("H3_CONTROL_DUMP") && !dit->dump_row_map) {
+            dit->dump_row_map = malloc((size_t)dit->sequence * sizeof(*rows));
+            if (dit->dump_row_map)
+                memcpy(dit->dump_row_map, rows,
+                       (size_t)dit->sequence * sizeof(*rows));
         }
         if (dit->token_reduction) {
             for (uint32_t row = 0; row < dit->reduced_sequence; row++) {
@@ -3383,6 +3393,37 @@ static void control_free(h3_dit *dit) {
         (void)h3_dit_schedule_set_control(dit->schedule, NULL, 0, NULL, 0);
 }
 
+static int control_dump_host(const char *name, const void *data,
+                             size_t bytes) {
+    const char *dir = getenv("H3_CONTROL_DUMP");
+    if (!dir || !data) return 1;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *file = fopen(path, "wb");
+    if (!file) return 0;
+    int ok = fwrite(data, 1, bytes, file) == bytes;
+    return fclose(file) == 0 && ok;
+}
+
+/* Read a BF16 tensor back mid-forward: submit (waits), read, begin again. */
+static int control_dump(h3_dit *dit, const char *name,
+                        const h3_gpu_tensor *tensor, size_t elements,
+                        char *error, size_t error_size) {
+    if (!dit->control_dumping || !tensor) return 1;
+    if (!gpu_op(dit, h3_gpu_submit(dit->gpu), error, error_size,
+                "control dump submit")) return 0;
+    uint16_t *host = malloc(elements * sizeof(*host));
+    int ok = host && h3_gpu_tensor_read_bf16(tensor, host, elements) &&
+             control_dump_host(name, host, elements * sizeof(*host));
+    free(host);
+    if (!ok) {
+        fail(error, error_size, "cannot dump %s", name);
+        return 0;
+    }
+    return gpu_op(dit, h3_gpu_begin(dit->gpu), error, error_size,
+                  "control dump begin");
+}
+
 static int control_place_index(const h3_dit *dit, unsigned block) {
     for (unsigned n = 0; n < dit->control_count; n++)
         if (dit->control_places[n] == block) return (int)n;
@@ -3538,6 +3579,40 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
     if (control_steps > steps) control_steps = steps;
     dit->control_steps = control_steps;
     dit->control_scale = scale;
+    if (getenv("H3_CONTROL_DUMP")) {
+        double *positions = malloc((size_t)dit->sequence * 3 * sizeof(*positions));
+        for (uint32_t row = 0; positions && row < dit->sequence; row++) {
+            positions[row * 3] = dit->layout.positions[row].t;
+            positions[row * 3 + 1] = dit->layout.positions[row].h;
+            positions[row * 3 + 2] = dit->layout.positions[row].w;
+        }
+        char meta[4096];
+        int length = snprintf(meta, sizeof(meta),
+            "sequence %u\nvideo_rows %u\nscale %.9g\nspatial_rope_scale %.9g\n"
+            "time_rows %u\ncontrol_count %u\nint8 %d %d %d\nsegments",
+            dit->sequence, dit->video_rows, scale, dit->spatial_rope_scale,
+            h3_dit_schedule_time_rows(dit->schedule), count, dit->int8_mlp,
+            dit->int8_qkv, dit->int8_attention_out);
+        for (size_t i = 0; i < dit->layout.segment_count &&
+                           length < (int)sizeof(meta) - 64; i++)
+            length += snprintf(meta + length, sizeof(meta) - length,
+                               " %d:%zu:%zu", (int)dit->layout.segments[i].kind,
+                               dit->layout.segments[i].start,
+                               dit->layout.segments[i].stop);
+        length += snprintf(meta + length, sizeof(meta) - length,
+                           "\nkinds text=%d video=%d\n", (int)H3_SEG_TEXT,
+                           (int)H3_SEG_VIDEO);
+        if (!control_dump_host("meta.txt", meta, (size_t)length) ||
+            !control_dump_host("positions.f64", positions,
+                               (size_t)dit->sequence * 3 * sizeof(*positions)) ||
+            !control_dump_host("rowmap.u32", dit->dump_row_map,
+                               (size_t)dit->sequence * sizeof(uint32_t)) ||
+            !control_dump_host("control_rows.f32", control_rows,
+                               control_elements * sizeof(float)))
+            fprintf(stderr, "h3: warning: control dump failed\n");
+        free(positions);
+        dit->control_dumped = 0;
+    }
     fprintf(stderr, "h3: control: %u blocks at layers 0..%u step %u, scale "
             "%.3g, steps 1-%d of %d%s\n", count, dit->control_places[count - 1],
             H3_DIT_BLOCKS / count, scale, control_steps, steps,
@@ -3551,6 +3626,21 @@ static int control_prepare(h3_dit *dit, char *error, size_t error_size) {
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
     size_t elements = (size_t)dit->sequence * HIDDEN;
+    if (dit->control_dumping) {
+        char name[64];
+        if (!control_dump(dit, "x.bf16", dit->hidden, elements, error,
+                          error_size) ||
+            !control_dump(dit, "time.bf16", h3_dit_schedule_time(dit->schedule),
+                          (size_t)h3_dit_schedule_time_rows(dit->schedule) *
+                          H3_DIT_TIME_DIM, error, error_size)) return 0;
+        for (unsigned n = 0; n < dit->control_count; n++) {
+            snprintf(name, sizeof(name), "table_%u.bf16", n);
+            if (!control_dump(dit, name, h3_dit_schedule_control(dit->schedule, n),
+                    (size_t)h3_dit_schedule_time_rows(dit->schedule) *
+                    H3_DIT_MODALITIES * H3_DIT_ADALN_SLOTS * HIDDEN,
+                    error, error_size)) return 0;
+        }
+    }
     OP(h3_gpu_copy_bf16(dit->gpu, dit->control_stream, 0, dit->hidden, 0,
                         elements), "control stream from packed input");
     size_t offset = 0;
@@ -3571,6 +3661,8 @@ static int control_prepare(h3_dit *dit, char *error, size_t error_size) {
                                    dit->control_hint, dit->control_before_b,
                                    0, elements, HIDDEN, 1.0f),
        "control re-base on the packed input");
+    if (!control_dump(dit, "c_in.bf16", dit->control_stream, elements,
+                      error, error_size)) return 0;
     return 1;
 #undef OP
 }
@@ -3598,6 +3690,18 @@ static int control_inject(h3_dit *dit, unsigned n, int step,
     OP(h3_gpu_linear_bf16(dit->gpu, dit->control_hint, dit->control_stream,
                           dit->control_after_w[n], NULL, dit->sequence, HIDDEN,
                           HIDDEN), "control after_proj");
+    size_t elements = (size_t)dit->sequence * HIDDEN;
+    char name[64];
+    snprintf(name, sizeof(name), "c_%u.bf16", n);
+    if (!control_dump(dit, name, dit->control_stream, elements, error,
+                      error_size)) return 0;
+    snprintf(name, sizeof(name), "hint_%u.bf16", n);
+    if (!control_dump(dit, name, dit->control_hint, elements, error,
+                      error_size)) return 0;
+    snprintf(name, sizeof(name), "hpre_%u.bf16", n);
+    if ((n == 0 || n + 1 == dit->control_count) &&
+        !control_dump(dit, name, dit->hidden, elements, error,
+                      error_size)) return 0;
     for (size_t i = 0; i < dit->layout.segment_count; i++) {
         const h3_segment *segment = &dit->layout.segments[i];
         if (segment->kind != H3_SEG_TEXT && segment->kind != H3_SEG_VIDEO)
@@ -3608,6 +3712,10 @@ static int control_inject(h3_dit *dit, unsigned n, int step,
             (segment->stop - segment->start) * HIDDEN, HIDDEN,
             dit->control_scale), "control skip");
     }
+    snprintf(name, sizeof(name), "hpost_%u.bf16", n);
+    if ((n == 0 || n + 1 == dit->control_count) &&
+        !control_dump(dit, name, dit->hidden, elements, error,
+                      error_size)) return 0;
     return 1;
 #undef OP
 }
@@ -3769,6 +3877,8 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
     if (evaluate_core) {
         int control_now = dit->control_count && step < dit->control_steps &&
             dit->control_scale > 0.0f;
+        dit->control_dumping = control_now && !dit->control_dumped &&
+            getenv("H3_CONTROL_DUMP") && !dit->ssd_streaming;
         if (control_now && !control_prepare(dit, error, error_size)) return 0;
         unsigned command_blocks = disable_command_split
             ? 0 : command_block_interval(dit);
@@ -3934,6 +4044,10 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             if (control_n >= 0 && !control_inject(
                     dit, (unsigned)control_n, step, error, error_size))
                 return 0;
+        }
+        if (dit->control_dumping) {
+            dit->control_dumping = 0;
+            dit->control_dumped = 1;
         }
         if (use_token_reduction &&
             token_reduction_end == H3_DIT_BLOCKS &&
@@ -4867,6 +4981,7 @@ int h3_dit_denoise_euler(h3_dit *dit, float *video_latent,
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
     control_free(dit);
+    free(dit->dump_row_map);
     for (int i = 0; i < dit->pdd_steps; i++) {
         h3_gpu_tensor_free(dit->pdd_w[i]);
         h3_gpu_tensor_free(dit->pdd_b[i]);
