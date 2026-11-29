@@ -3430,6 +3430,123 @@ static int control_place_index(const h3_dit *dit, unsigned block) {
     return -1;
 }
 
+/* H3_CONTROL_EXPORT_INT8=<dir>: write the runtime-quantized control
+ * matrices (same quantizer as the main stack, so loading them back is
+ * bit-identical) to <dir>/control-int8.safetensors. The small tensors (norms,
+ * AdaLN projections, before/after_proj, control_proj_in) go next to it in
+ * control-rest.safetensors (tools/convert_controlnet.py --int8-rest). */
+static void control_export_int8(h3_dit *dit, unsigned count) {
+    const char *directory = getenv("H3_CONTROL_EXPORT_INT8");
+    if (!directory || !*directory) return;
+    static const char *names[4] = {"attn.qkv_proj.weight",
+                                   "attn.out_proj.weight", "mlp.fc1.weight",
+                                   "mlp.fc2.weight"};
+    size_t capacity = 65536, used = 0;
+    char *json = malloc(capacity);
+    if (!json) return;
+    used += (size_t)snprintf(json, capacity,
+        "{\"__metadata__\":{\"h3_quant\":\"int8-row\",\"h3_quant_version\":"
+        "\"1\",\"producer\":\"h3 controlnet export\"}");
+    uint64_t offset = 0;
+    for (unsigned n = 0; n < count; n++) {
+        h3_dit_block *b = &dit->control_blocks[n];
+        const h3_gpu_tensor *w[4] = {b->qkv_int8, b->out_int8, b->fc1_int8,
+                                     b->fc2_int8};
+        const h3_gpu_tensor *sc[4] = {b->qkv_scales, b->out_scales,
+                                      b->fc1_scales, b->fc2_scales};
+        for (unsigned which = 0; which < 4; which++) {
+            if (!w[which] || !sc[which]) { free(json); return; }
+            uint64_t rows, columns;
+            quant_shape(which, &rows, &columns);
+            used += (size_t)snprintf(json + used, capacity - used,
+                ",\"control_blocks.%u.%s\":{\"dtype\":\"I8\",\"shape\":[%llu,%llu],"
+                "\"data_offsets\":[%llu,%llu]},\"control_blocks.%u.%s_scale\":{"
+                "\"dtype\":\"F32\",\"shape\":[%llu],\"data_offsets\":[%llu,%llu]}",
+                n, names[which], (unsigned long long)rows,
+                (unsigned long long)columns, (unsigned long long)offset,
+                (unsigned long long)(offset + rows * columns), n, names[which],
+                (unsigned long long)rows,
+                (unsigned long long)(offset + rows * columns),
+                (unsigned long long)(offset + rows * columns + rows * 4));
+            offset += rows * columns + rows * 4;
+        }
+    }
+    used += (size_t)snprintf(json + used, capacity - used, "}");
+    while (used % 8) json[used++] = ' ';
+    char path[4200];
+    snprintf(path, sizeof(path), "%s/control-int8.safetensors", directory);
+    FILE *file = fopen(path, "wb");
+    if (file) {
+        uint64_t header_size = used;
+        fwrite(&header_size, sizeof(header_size), 1, file);
+        fwrite(json, 1, used, file);
+        for (unsigned n = 0; n < count; n++) {
+            h3_dit_block *b = &dit->control_blocks[n];
+            const h3_gpu_tensor *w[4] = {b->qkv_int8, b->out_int8,
+                                         b->fc1_int8, b->fc2_int8};
+            const h3_gpu_tensor *sc[4] = {b->qkv_scales, b->out_scales,
+                                          b->fc1_scales, b->fc2_scales};
+            for (unsigned which = 0; which < 4; which++) {
+                uint64_t rows, columns;
+                quant_shape(which, &rows, &columns);
+                fwrite(h3_gpu_tensor_contents(w[which]), 1,
+                       (size_t)(rows * columns), file);
+                fwrite(h3_gpu_tensor_contents(sc[which]), 4, (size_t)rows,
+                       file);
+            }
+        }
+        fclose(file);
+        fprintf(stderr, "h3: control int8 exported to %s\n", path);
+    }
+    free(json);
+}
+
+/* Offline int8 control block: norms from the store, the four matrices and
+ * their row scales streamed straight into GPU buffers (no BF16 copy). */
+static int control_load_int8_block(h3_dit *dit, h3_dit_block *block,
+                                   unsigned n, char *error,
+                                   size_t error_size) {
+    static const char *names[4] = {"attn.qkv_proj.weight",
+                                   "attn.out_proj.weight", "mlp.fc1.weight",
+                                   "mlp.fc2.weight"};
+    h3_gpu_tensor **weights[4] = {&block->qkv_int8, &block->out_int8,
+                                  &block->fc1_int8, &block->fc2_int8};
+    h3_gpu_tensor **scales[4] = {&block->qkv_scales, &block->out_scales,
+                                 &block->fc1_scales, &block->fc2_scales};
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "control_blocks.%u.", n);
+    if (!load_block_norms(dit, block, prefix, error, error_size)) return 0;
+    for (unsigned which = 0; which < 4; which++) {
+        uint64_t rows, columns;
+        quant_shape(which, &rows, &columns);
+        char name[128], scale_name[160];
+        snprintf(name, sizeof(name), "%s%s", prefix, names[which]);
+        snprintf(scale_name, sizeof(scale_name), "%s_scale", name);
+        const h3_st_header *header = NULL, *scale_header = NULL;
+        const h3_st_tensor *w = h3_weight_find(dit->control_store, name,
+                                               &header);
+        const h3_st_tensor *s = h3_weight_find(dit->control_store, scale_name,
+                                               &scale_header);
+        if (!w || !s || w->dtype != H3_DTYPE_I8 || s->dtype != H3_DTYPE_F32 ||
+            (uint64_t)(w->data_end - w->data_begin) != rows * columns ||
+            h3_st_tensor_elements(s) != rows) {
+            fail(error, error_size, "bad int8 control tensor %s", name);
+            return 0;
+        }
+        *weights[which] = quant_read_bytes(dit, header->path, w, error,
+                                           error_size);
+        *scales[which] = h3_gpu_tensor_new_f32(dit->gpu, (size_t)rows);
+        if (!*weights[which] || !*scales[which] ||
+            !h3_gpu_tensor_stream_file(*scales[which], scale_header->path,
+                                       s->file_offset, (size_t)rows,
+                                       error, error_size)) {
+            if (!error[0]) fail(error, error_size, "cannot load %s", name);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int h3_dit_set_control(h3_dit *dit, const char *weights_path,
                        const float *control_rows, size_t control_elements,
                        float scale, float end_fraction,
@@ -3466,6 +3583,9 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
         char *slash = strrchr(directory, '/');
         if (slash) *slash = '\0'; else snprintf(directory, sizeof(directory), ".");
     }
+    h3_gpu_stats before_stats;
+    memset(&before_stats, 0, sizeof(before_stats));
+    (void)h3_gpu_get_stats(dit->gpu, &before_stats);
     char detail[512];
     dit->control_store = h3_weight_store_open(directory, detail,
                                               sizeof(detail));
@@ -3499,10 +3619,25 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
     dit->weights = dit->control_store;
     dit->loras = NULL;
     int ok = 1;
+    const h3_st_header *first_header = NULL;
+    const h3_st_tensor *first = h3_weight_find(
+        dit->control_store, "control_blocks.0.attn.qkv_proj.weight",
+        &first_header);
+    int offline_int8 = first && first->dtype == H3_DTYPE_I8;
+    if (offline_int8 && !(dit->int8_mlp && dit->int8_qkv &&
+                          dit->int8_attention_out && !dit->keep_bf16_mlp &&
+                          !dit->keep_bf16_qkv &&
+                          !dit->keep_bf16_attention_out)) {
+        fail(error, error_size, "int8 control weights need the int8 DiT "
+             "path; pass the native BF16 control file instead");
+        ok = 0;
+    }
     for (unsigned n = 0; ok && n < count; n++) {
         char prefix[64], name[96];
         snprintf(prefix, sizeof(prefix), "control_blocks.%u.", n);
-        ok = load_block(dit, &dit->control_blocks[n], prefix,
+        ok = offline_int8 ? control_load_int8_block(
+                dit, &dit->control_blocks[n], n, error, error_size) :
+            load_block(dit, &dit->control_blocks[n], prefix,
                         error, error_size) &&
             (!dit->int8_mlp || quantize_block_mlp(
                 dit, &dit->control_blocks[n], error, error_size)) &&
@@ -3511,6 +3646,7 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
             (!dit->int8_attention_out || quantize_block_attention_out(
                 dit, &dit->control_blocks[n], error, error_size));
         if (!ok) break;
+        /* offline_int8: the ?: above already holds the whole load. */
         snprintf(name, sizeof(name), "%safter_proj.weight", prefix);
         dit->control_after_w[n] = bf2(dit, name, HIDDEN, HIDDEN,
                                       error, error_size);
@@ -3533,6 +3669,10 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
                              error, error_size) : NULL;
         ok = proj_b != NULL;
     }
+    if (ok && !offline_int8) control_export_int8(dit, count);
+    h3_gpu_stats blocks_stats;
+    memset(&blocks_stats, 0, sizeof(blocks_stats));
+    (void)h3_gpu_get_stats(dit->gpu, &blocks_stats);
     dit->weights = main_store;
     dit->loras = main_loras;
     if (ok) {
@@ -3579,6 +3719,14 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
     if (control_steps > steps) control_steps = steps;
     dit->control_steps = control_steps;
     dit->control_scale = scale;
+    h3_gpu_stats after_stats;
+    memset(&after_stats, 0, sizeof(after_stats));
+    (void)h3_gpu_get_stats(dit->gpu, &after_stats);
+    fprintf(stderr, "h3: control GPU memory: blocks +%.2f GB, all +%.2f GB "
+            "(live %.2f GB, peak %.2f GB)\n",
+            ((double)blocks_stats.live_bytes - before_stats.live_bytes) / 1e9,
+            ((double)after_stats.live_bytes - before_stats.live_bytes) / 1e9,
+            after_stats.live_bytes / 1e9, after_stats.peak_live_bytes / 1e9);
     if (getenv("H3_CONTROL_DUMP")) {
         double *positions = malloc((size_t)dit->sequence * 3 * sizeof(*positions));
         for (uint32_t row = 0; positions && row < dit->sequence; row++) {
@@ -3616,7 +3764,8 @@ int h3_dit_set_control(h3_dit *dit, const char *weights_path,
     fprintf(stderr, "h3: control: %u blocks at layers 0..%u step %u, scale "
             "%.3g, steps 1-%d of %d%s\n", count, dit->control_places[count - 1],
             H3_DIT_BLOCKS / count, scale, control_steps, steps,
-            dit->int8_mlp ? ", int8" : ", BF16");
+            offline_int8 ? ", offline int8" :
+            dit->int8_mlp ? ", int8 (quantized at load)" : ", BF16");
     return 1;
 }
 

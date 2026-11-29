@@ -11,6 +11,9 @@ Inverse of VideoX-Fun `minimax_h3_conversion.py` (Apache-2.0, aigc-apps/VideoX-F
 before_proj / after_proj / adaln_proj keep their names.
 
 Usage: python3 -I convert_controlnet.py SRC.safetensors DST.safetensors
+       python3 -I convert_controlnet.py --int8-rest NATIVE.safetensors DIR/control-rest.safetensors
+         (everything of the native file except the four int8-exported matrices per block;
+          the matrices come from H3_CONTROL_EXPORT_INT8=DIR, see h3_dit.c control_export_int8)
 """
 import json
 import struct
@@ -115,5 +118,30 @@ def main(src, dst):
     print(f"wrote {dst}: {len(out)} tensors, {offset} bytes")
 
 
+def int8_rest(native, dst):
+    f, h, base = read_header(native)
+    skip = ("attn.qkv_proj.weight", "attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight")
+    keep = [k for k in h if not k.endswith(skip)]
+    header, offset = {}, 0
+    for k in keep:
+        a, b = h[k]["data_offsets"]
+        header[k] = {"dtype": h[k]["dtype"], "shape": h[k]["shape"], "data_offsets": [offset, offset + b - a]}
+        offset += b - a
+    header["__metadata__"] = {"format": "h3c-native-int8-rest"}
+    hb = json.dumps(header, separators=(",", ":")).encode()
+    hb += b" " * ((-len(hb)) % 8)
+    with open(dst, "wb") as o:
+        o.write(struct.pack("<Q", len(hb)))
+        o.write(hb)
+        for k in keep:
+            a, b = h[k]["data_offsets"]
+            f.seek(base + a)
+            o.write(f.read(b - a))
+    print(f"wrote {dst}: {len(keep)} tensors, {offset} bytes")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    if sys.argv[1] == "--int8-rest":
+        int8_rest(sys.argv[2], sys.argv[3])
+    else:
+        main(sys.argv[1], sys.argv[2])
