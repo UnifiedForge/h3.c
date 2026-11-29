@@ -159,12 +159,15 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
         !h3_key_file(&key, "init", params->init_video) ||
         !h3_key_file(&key, "initlat", params->init_latent) ||
         !h3_key_append(&key, "|sigmas=%s",
-                       params->custom_sigmas ? params->custom_sigmas : "") ||
-        !h3_key_file(&key, "control", params->control_video) ||
-        !h3_key_file(&key, "controlw", params->control_weights) ||
-        !h3_key_append(&key, "|control-scale=%.6g|control-end=%.6g",
-                       params->control_video ? params->control_scale : 0.0,
-                       params->control_video ? params->control_end : 0.0)) goto failed;
+                       params->custom_sigmas ? params->custom_sigmas : "")) goto failed;
+    /* UnifiedForge controlnet: only a control run extends the key, so every
+     * existing key (te_cache, pinned characters, resume files) stays valid. */
+    if (params->control_video &&
+        (!h3_key_file(&key, "control", params->control_video) ||
+         !h3_key_file(&key, "controlw", params->control_weights) ||
+         !h3_key_append(&key, "|control-scale=%.6g|control-end=%.6g",
+                        params->control_scale, params->control_end)))
+        goto failed;
     for (size_t index = 0; index < params->reference_count; index++) {
         const h3_reference *reference = &params->references[index];
         if (!h3_key_append(&key, "|ref=%d:%d", reference->kind,
